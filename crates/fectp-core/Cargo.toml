@@ -36,5 +36,7 @@ post-quantum = ["dep:ml-kem"]
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
-snow = "0.10"
+# Only what the interop tests use. The default features add AES-GCM and SHA-2,
+# whose current releases need rustc 1.88 and 1.89, above this crate's MSRV.
+snow = { version = "0.10", default-features = false, features = ["std", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
 getrandom = { workspace = true }
