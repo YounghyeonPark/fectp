@@ -1,9 +1,11 @@
-# FECTP version 2 — post-quantum key agreement (draft)
+# FECTP wire specification, version 2 — post-quantum key agreement
 
-**Status: draft. Nothing here is implemented, and nothing here is normative
-until it moves into `SPEC.md`.** Version 1 remains the only protocol this
-repository speaks. The README's "no post-quantum option" stays true until a
-release says otherwise.
+**Normative.** Implemented in 0.4.0 behind `fectp-core`'s `post-quantum`
+feature, which `fectp` and the C ABI enable. D90 in `DECISIONS.md` records
+why it is shaped as it is and what review changed.
+
+The key words MUST, MUST NOT, SHOULD, SHOULD NOT, and MAY are to be
+interpreted as in RFC 2119.
 
 This document describes only what version 2 changes. Everything it does not
 mention is as in `SPEC.md` version 1, and section numbers below refer to that
@@ -33,8 +35,8 @@ as well as X25519, so a recording stays closed unless both are broken.
 - **Pre-shared-key mode needs nothing.** `NNpsk0` already mixes the
   pre-shared key into every session key, so a recording of a pre-shared-key
   session does not open by breaking X25519 alone, provided the secret has
-  real entropy (32 random bytes or more). This is true of version 1 today and
-  should be said in `THREAT-MODEL.md` independently of this draft.
+  real entropy (32 random bytes or more). Pre-shared-key mode therefore stays
+  in version 1 (§3.8).
 - **Resumption needs nothing.** Its key is derived from the session it
   resumes (§4.6). A ticket from a version-2 session carries that session's
   protection into the resumed one.
@@ -190,9 +192,11 @@ version-2 ticket, whose key already depends on ML-KEM.
 
 On `HandshakeInit`: process it as in version 1. If it authenticates, keep the
 handshake state, the initiator's address and `session_id`, and `ek_commit`,
-and wait for `KemKey`. This counts against the session table exactly as a
-version-1 session awaiting its first frame does (§1.2.1, §7), and is evicted
-on the same terms. Do not send message 2 yet.
+and wait for `KemKey`. Do not send message 2 yet. A responder MUST bound how
+many handshakes wait like this and how long each waits, and SHOULD bound how
+many one source address may hold whatever its port, so that one sender cannot
+push others out. The reference implementation holds 64, at most 8 per IP
+address, for 10 seconds each.
 
 On `KemKey`:
 
@@ -211,7 +215,13 @@ the initiator's retransmission recovers it, and back-to-back datagrams are
 seldom reordered.
 
 A repeated `HandshakeInit` or `KemKey` for a handshake already answered is
-handled as a repeated version-1 `HandshakeInit` is.
+handled as a repeated version-1 `HandshakeInit` is — never by handshaking
+again — with one restriction. Message 2 is at least 1,158 bytes, so a
+responder that sends it again MUST do so only in answer to a frame at least
+that long: in practice a repeated `KemKey`, which a retransmitting initiator
+sends with every `HandshakeInit`. Answering a repeated `HandshakeInit`, or any
+shorter frame naming the session, would let a sender who forges a victim's
+address buy over a kilobyte for each 14 bytes it sends.
 
 ### 3.6 Message 2 — `HandshakeResponse`
 
@@ -251,10 +261,15 @@ has authenticated and whose `KemKey` matches its commitment.
 
 ### 3.8 Resumption and pre-shared-key mode
 
-Unchanged in layout and processing, with `version = 2` in the header. A
-responder MUST redeem a ticket only in the version of the session that issued
-it: a version-1 ticket offered in a version-2 `ResumeInit` would yield a
-session labelled post-quantum whose key is not.
+Resumption is unchanged in layout and processing, with `version = 2` in the
+header. A responder MUST redeem a ticket only in the version of the session
+that issued it: a version-1 ticket offered in a version-2 `ResumeInit` would
+yield a session labelled post-quantum whose key is not. A ticket stored outside
+the implementation therefore has to keep its version with it.
+
+Pre-shared-key mode (`SPEC.md` §1.2.1) has no version 2. It needs none (§1.1),
+and a second spelling of the same handshake would only be a second thing to
+get wrong. Its frames carry `version = 1`.
 
 ## 4. Constants added or changed
 
@@ -291,7 +306,7 @@ depend on the target.
 | `unsafe` in the crate itself | none | 63 sites; 193 in `libcrux-intrinsics` |
 | `no_std` without `alloc` | yes | yes |
 | correctness argument | tests and KATs | formally verified (hax/F\*) |
-| MSRV | 1.87 (0.3.3: 1.85) | not declared |
+| MSRV | 1.87 (`ml-kem` 0.3.3: 1.85) | not declared |
 | maturity | 0.x, same family as this crate's other primitives | 0.0.x |
 
 **Recommendation: `ml-kem`.** It is a third of the flash, has no `unsafe` of
@@ -310,39 +325,35 @@ needs 32–63 KB of stack for one operation. The README's target is a device
 with 32 KiB of RAM, and version 1's whole session is 358 bytes. Stack-optimised
 ML-KEM implementations in C exist; neither Rust crate is one.
 
-So ML-KEM belongs behind a Cargo feature of `fectp-core` that is off by
-default. A `no_std` build without it is exactly today's, at 23.4 KiB, and
-speaks version 1 — and pre-shared-key mode, which already resists a
-recording (§1.1). `fectp` and the C ABI enable it, and the footprint image
+So ML-KEM is behind a Cargo feature of `fectp-core` that is off by default.
+A `no_std` build without it speaks version 1 — and pre-shared-key mode, which
+already resists a recording (§1.1) — at 24,368 bytes of flash, 460 more than
+0.3.2 measured on the same compiler: the version every frame and ticket now
+carries. With it the same image is 40,464 bytes, ML-KEM-768 and version 2's
+paths adding 16,060. `fectp` and the C ABI enable it; `crates/footprint`
 measures both configurations.
 
-## 6. Implementation plan
+## 6. Where it is implemented and tested
 
-1. `fectp-core`, behind a `post-quantum` feature: the `IKpsk2` processing,
-   `KemKey`, the commitment and `psk` derivation, version-2 framing, ticket
-   version binding. Validate the Noise layer against `snow`'s `IKpsk2` in both
-   roles, feeding both the same `psk`, as `tests/interop.rs` does for `IK`.
-2. A version-2 vector in `docs/test-vectors.txt`, generated from fixed seeds,
-   so another implementation can check the whole handshake byte for byte.
-3. `fectp`: pending-handshake state for the gap between `HandshakeInit` and
-   `KemKey`, retransmission of both, the responder's refuse-version-1 option,
-   and the initiator's per-connection choice. Tests over the emulated NATs
-   with loss and reordering between the two frames.
-4. The C ABI and both bindings.
-5. A `protocol-adversary` pass over §3.5 before anything ships, and the
-   footprint image built with and without the feature.
+- `fectp-core`, behind `post-quantum`: `Initiator::post_quantum`,
+  `write_kem_key`, `Responder::accepts_kem_key` and
+  `write_response_with_kem_key`, and the `IKpsk2` processing in
+  `noise/handshake.rs`, validated against `snow` in both roles
+  (`tests/interop.rs`).
+- [test-vectors-v2.txt](test-vectors-v2.txt): a whole version-2 handshake from
+  fixed seeds, byte for byte, replayed by `tests/vectors_v2.rs`.
+- `fectp`: `PostQuantum` on `Endpoint` and `Connection::connect_post_quantum`,
+  with loss and reordering of the two opening frames tested over a relay.
+- The C ABI: `fectp_initiator_new_post_quantum` and the calls beside it, and
+  the same in both bindings.
 
-This is a minor release (0.4.0): the MSRV rises to 1.87, and message-2 data
-above 42 bytes becomes an error in a version-2 session.
+## 7. Decisions taken
 
-## 7. Decisions still open
-
-- **The default.** Proposed: in 0.4.0 an initiator speaks version 1 unless
-  asked for version 2, and a responder accepts both; a later release makes
-  version 2 the default once deployed peers understand it. The opposite
-  default would break every 0.3.x responder an upgraded initiator talks to.
-- **MSRV 1.87 for everyone, or only with the feature.** Proposed: everyone,
-  because `fectp` enables the feature and one declared MSRV is simpler to keep
-  honest than two.
-- **ML-KEM-512 for constrained peers.** Not proposed: it does not fix the
-  stack, which is the actual obstacle there.
+- **The default.** In 0.4.0 an initiator speaks version 1 unless asked for
+  version 2, and a responder accepts both. A later release can make version 2
+  the default once deployed peers understand it; the opposite order would
+  break every 0.3.x responder an upgraded initiator talks to.
+- **MSRV 1.87 for everyone**, not only with the feature: `fectp` enables it,
+  and one declared MSRV is simpler to keep honest than two.
+- **No ML-KEM-512 for constrained peers.** It does not fix the stack, which is
+  the actual obstacle there.

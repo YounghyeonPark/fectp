@@ -46,6 +46,12 @@ import { fileURLToPath } from "node:url";
 /** Length of a public or secret key, in bytes. */
 export const KEY_LEN = 32;
 
+/** Protocol version 2, whose handshake mixes ML-KEM-768 in with X25519. */
+export const VERSION_2 = 2;
+
+/** A version-2 `KemKey` frame is always exactly this long. */
+export const KEM_KEY_FRAME_LEN = 1198;
+
 const OK = 0;
 const ERR_NULL = -1;
 const ERR_BUFFER = -2;
@@ -165,6 +171,12 @@ function load() {
     identityFree: lib.func("fectp_identity_free", "void", [ptr]),
 
     initiatorNew: lib.func("fectp_initiator_new", ptr, [ptr, u8, "uint32_t", "uint16_t"]),
+    initiatorNewPostQuantum: lib.func(
+      "fectp_initiator_new_post_quantum",
+      ptr,
+      [ptr, u8, "uint32_t", "uint16_t"],
+    ),
+    initiatorWriteKemKey: lib.func("fectp_initiator_write_kem_key", "intptr_t", [ptr, u8, "size_t"]),
     initiatorWriteInit: lib.func(
       "fectp_initiator_write_init",
       "intptr_t",
@@ -188,10 +200,22 @@ function load() {
       "intptr_t",
       [slot, u8, "size_t", u8, "size_t", outPtr],
     ),
+    responderVersion: lib.func("fectp_responder_version", "intptr_t", [ptr]),
+    responderAcceptsKemKey: lib.func(
+      "fectp_responder_accepts_kem_key",
+      "intptr_t",
+      [ptr, u8, "size_t"],
+    ),
+    responderWriteResponseWithKemKey: lib.func(
+      "fectp_responder_write_response_with_kem_key",
+      "intptr_t",
+      [slot, u8, "size_t", u8, "size_t", u8, "size_t", outPtr],
+    ),
     responderFree: lib.func("fectp_responder_free", "void", [ptr]),
 
     sessionSeal: lib.func("fectp_session_seal", "intptr_t", [ptr, u8, "size_t", u8, "size_t"]),
     sessionOpen: lib.func("fectp_session_open", "intptr_t", [ptr, u8, "size_t", u8, "size_t"]),
+    sessionVersion: lib.func("fectp_session_version", "intptr_t", [ptr]),
     sessionFree: lib.func("fectp_session_free", "void", [ptr]),
   };
 }
@@ -395,6 +419,11 @@ export class Session extends Handle {
     super(ptr, lib.sessionFree);
   }
 
+  /** 1, or {@link VERSION_2} if the keys depend on ML-KEM-768 as well. */
+  get version(): number {
+    return check(lib.sessionVersion(this.raw));
+  }
+
   /** Encrypts a payload into a frame to put on the wire. */
   seal(payload: Uint8Array = new Uint8Array()): Uint8Array {
     const out = scratch();
@@ -415,14 +444,27 @@ export class Session extends Handle {
   }
 }
 
-/** The side that starts a handshake. */
+/**
+ * The side that starts a handshake.
+ *
+ * With `postQuantum` it speaks protocol version 2, which mixes ML-KEM-768 into
+ * the keys. The opening flight is then two frames — {@link writeInit} and
+ * {@link writeKemKey} — sent together and resent together. A peer that does
+ * not speak version 2 does not answer, and nothing falls back to version 1.
+ */
 export class Initiator extends Handle {
-  constructor(identity: Identity, peerPublic: Uint8Array, sessionId: number, maxFrame = 1200) {
+  constructor(
+    identity: Identity,
+    peerPublic: Uint8Array,
+    sessionId: number,
+    maxFrame = 1200,
+    postQuantum = false,
+  ) {
     if (peerPublic.length !== KEY_LEN) {
       throw new RangeError(`a public key is ${KEY_LEN} bytes, not ${peerPublic.length}`);
     }
     super(
-      lib.initiatorNew(
+      (postQuantum ? lib.initiatorNewPostQuantum : lib.initiatorNew)(
         (identity as unknown as { raw: unknown }).raw,
         Buffer.from(peerPublic),
         sessionId,
@@ -438,6 +480,18 @@ export class Initiator extends Handle {
     const n = check(
       lib.initiatorWriteInit(this.raw, Buffer.from(payload), payload.length, out, out.length),
     );
+    return new Uint8Array(out.subarray(0, n));
+  }
+
+  /**
+   * A version-2 handshake's second frame, after {@link writeInit}: always
+   * {@link KEM_KEY_FRAME_LEN} bytes, the same each time. Throws
+   * {@link ProtocolError} for a version-1 initiator, or before the opening
+   * frame has been written.
+   */
+  writeKemKey(): Uint8Array {
+    const out = scratch(KEM_KEY_FRAME_LEN);
+    const n = check(lib.initiatorWriteKemKey(this.raw, out, out.length));
     return new Uint8Array(out.subarray(0, n));
   }
 
@@ -477,9 +531,59 @@ export class Responder extends Handle {
   }
 
   /**
+   * The version of the opening frame read: 1, or {@link VERSION_2}.
+   *
+   * A version-2 handshake is finished by {@link writeResponseWithKemKey} once
+   * its `KemKey` frame has arrived; {@link writeResponse} refuses it.
+   */
+  get version(): number {
+    return check(lib.responderVersion(this.raw));
+  }
+
+  /**
+   * Whether `frame` is the `KemKey` this version-2 handshake waits for.
+   *
+   * Changes nothing: on `false` — a stray, forged or stale frame — keep
+   * waiting, since the real one may still arrive.
+   */
+  acceptsKemKey(frame: Uint8Array): boolean {
+    return check(lib.responderAcceptsKemKey(this.raw, Buffer.from(frame), frame.length)) === 1;
+  }
+
+  /**
+   * The version-2 reply, answering `kemKey`, producing a session.
+   *
+   * **Consumes this responder**, so check `kemKey` with
+   * {@link acceptsKemKey} first. The reply is 1,158 bytes plus `payload`:
+   * 42 bytes of payload fit a 1,200-byte datagram.
+   */
+  writeResponseWithKemKey(
+    kemKey: Uint8Array,
+    payload: Uint8Array = new Uint8Array(),
+  ): { session: Session; frame: Uint8Array } {
+    const slot = [this.take()];
+    const out = scratch();
+    const session: unknown[] = [null];
+    const n = check(
+      lib.responderWriteResponseWithKemKey(
+        slot,
+        Buffer.from(kemKey),
+        kemKey.length,
+        Buffer.from(payload),
+        payload.length,
+        out,
+        out.length,
+        session,
+      ),
+    );
+    return { session: new Session(session[0]), frame: new Uint8Array(out.subarray(0, n)) };
+  }
+
+  /**
    * The reply, producing a session.
    *
    * **Consumes this responder**, as {@link Initiator.readResponse} does.
+   * Version 1 only: see {@link version}.
    */
   writeResponse(payload: Uint8Array = new Uint8Array()): { session: Session; frame: Uint8Array } {
     const slot = [this.take()];

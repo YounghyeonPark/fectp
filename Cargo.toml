@@ -5,9 +5,9 @@ members = ["crates/fectp-core", "crates/fectp", "crates/ffi", "crates/bench"]
 exclude = ["crates/footprint", "fuzz"]
 
 [workspace.package]
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.87"
 license = "BSD-3-Clause"
 repository = "https://github.com/YounghyeonPark/fectp"
 

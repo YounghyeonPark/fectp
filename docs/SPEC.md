@@ -30,10 +30,14 @@ frame whose version it does not implement.
 Version 1 defines two handshakes: the full `IK` handshake of §4.4–§4.5 and
 the resumption handshake of §4.7–§4.8. Both are fixed per version.
 
-The cipher suite is fixed per version, not negotiated. A future suite — a
-post-quantum one, in particular — is a new protocol version, not a negotiated
-option within version 1. This removes downgrade negotiation from the protocol
-entirely.
+The cipher suite is fixed per version, not negotiated. A new suite is a new
+protocol version, not a negotiated option within version 1. This removes
+downgrade negotiation from the protocol entirely.
+
+Version 2, which mixes ML-KEM-768 into the full handshake, is defined in
+[SPEC-v2.md](SPEC-v2.md) as the changes it makes to this document. An
+implementation MAY speak both; which one it opens a session in is its own
+choice, and there is no fallback from one to the other.
 
 ### 1.2 Security modes
 
@@ -171,7 +175,7 @@ authentication. Implementations SHOULD preserve this property.
 ### 3.1 Version and type
 
 `version` MUST be `1` for this specification. A receiver MUST reject any other
-value.
+value, unless it also implements [version 2](SPEC-v2.md), which adds type 14.
 
 | `type` | meaning |
 |---|---|

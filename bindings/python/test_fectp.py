@@ -288,5 +288,55 @@ class HardwareKey(unittest.TestCase):
             initiator.close()
         self.assertNotIn(number, fectp._held_keys, "released once nothing can call it")
 
+class PostQuantum(unittest.TestCase):
+    """Version 2: two opening frames, and a responder that waits for the second."""
+
+    def test_a_version_2_handshake_completes(self):
+        server_id = fectp.Identity.generate()
+        client_id = fectp.Identity.generate()
+        initiator = fectp.Initiator(client_id, server_id.public, session_id=7, post_quantum=True)
+        responder = fectp.Responder(server_id)
+
+        opening = initiator.write_init(b"early")
+        kem_key = initiator.write_kem_key()
+        self.assertEqual(len(kem_key), fectp.KEM_KEY_FRAME_LEN)
+        self.assertEqual(kem_key, initiator.write_kem_key(), "the same bytes every time")
+
+        self.assertEqual(responder.read_init(opening), b"early")
+        self.assertEqual(responder.version, fectp.VERSION_2)
+        altered = bytearray(kem_key)
+        altered[100] ^= 1
+        self.assertFalse(responder.accepts_kem_key(bytes(altered)))
+        self.assertTrue(responder.accepts_kem_key(kem_key))
+
+        server, reply = responder.write_response_with_kem_key(kem_key, b"hi")
+        self.assertLessEqual(len(reply), 1200)
+        client, said = initiator.read_response(reply)
+        self.assertEqual(said, b"hi")
+        self.assertEqual(client.version, fectp.VERSION_2)
+        self.assertEqual(server.version, fectp.VERSION_2)
+        self.assertEqual(server.open(client.seal(b"up")), b"up")
+        self.assertEqual(client.open(server.seal(b"down")), b"down")
+
+    def test_the_version_1_reply_is_refused_and_the_responder_consumed(self):
+        server_id = fectp.Identity.generate()
+        initiator = fectp.Initiator(
+            fectp.Identity.generate(), server_id.public, session_id=8, post_quantum=True
+        )
+        responder = fectp.Responder(server_id)
+        responder.read_init(initiator.write_init())
+        with self.assertRaises(fectp.ProtocolError):
+            responder.write_response()
+        with self.assertRaises(fectp.FectpError):
+            responder.version
+
+    def test_a_version_1_initiator_has_no_kem_key(self):
+        server_id = fectp.Identity.generate()
+        initiator = fectp.Initiator(fectp.Identity.generate(), server_id.public, session_id=9)
+        initiator.write_init()
+        with self.assertRaises(fectp.ProtocolError):
+            initiator.write_kem_key()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -339,3 +339,150 @@ fn both_peers_derive_the_same_resumption_key() {
         "the resumption key must not be a transport key"
     );
 }
+
+// `IKpsk2`, version 2's full handshake. The key in the `psk` slot is the
+// ML-KEM result there; here it is a constant, because what is under test is
+// the Noise layer — that the psk-pattern `e` rule and the late `psk` token put
+// us on the same key schedule as an independent implementation. Ours learns
+// the key only between messages, as it does in version 2; snow is told it up
+// front, which a conforming schedule cannot tell apart.
+
+#[cfg(feature = "post-quantum")]
+const PSK2_PARAMS: &str = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
+#[cfg(feature = "post-quantum")]
+const PSK2: [u8; 32] = [0x5a; 32];
+
+#[cfg(feature = "post-quantum")]
+#[test]
+fn our_ikpsk2_initiator_talks_to_snow() {
+    let responder_public = *Keypair::from_secret(RESPONDER_SECRET).public();
+    let mut ours = HandshakeState::initiator_psk2(
+        Keypair::from_secret(INITIATOR_SECRET),
+        responder_public,
+        PROLOGUE,
+    );
+    let mut theirs = Builder::new(PSK2_PARAMS.parse().unwrap())
+        .local_private_key(&RESPONDER_SECRET)
+        .prologue(PROLOGUE)
+        .psk(2, &PSK2)
+        .build_responder()
+        .expect("snow responder");
+
+    let mut wire = [0u8; 1024];
+    let mut plain = [0u8; 1024];
+    let n = ours
+        .write_message_1(&mut OsRng, b"0-RTT", &mut wire)
+        .expect("write message 1");
+    let len = theirs
+        .read_message(&wire[..n], &mut plain)
+        .expect("snow reads 1");
+    assert_eq!(&plain[..len], b"0-RTT");
+
+    let n = theirs
+        .write_message(b"welcome", &mut wire)
+        .expect("snow writes 2");
+    // Without the key, message 2 cannot be read: the order is enforced.
+    let mut early = HandshakeState::initiator_psk2(
+        Keypair::from_secret(INITIATOR_SECRET),
+        responder_public,
+        PROLOGUE,
+    );
+    early
+        .write_message_1(&mut OsRng, b"", &mut [0u8; 256])
+        .expect("write message 1");
+    assert!(early.read_message_2(&wire[..n], &mut plain).is_err());
+
+    // Nor by this one, which must refuse before it has mixed anything in.
+    assert!(ours.read_message_2(&wire[..n], &mut plain).is_err());
+    ours.set_psk(&PSK2).expect("psk");
+    let len = ours.read_message_2(&wire[..n], &mut plain).expect("read 2");
+    assert_eq!(&plain[..len], b"welcome");
+
+    let (our_send, _) = ours.split().expect("split");
+    let mut transport = theirs.into_transport_mode().expect("transport");
+    let mut buf = [0u8; 64];
+    buf[..4].copy_from_slice(b"ping");
+    let ct = our_send.encrypt_at(&[], 0, &mut buf, 4).expect("seal");
+    let len = transport
+        .read_message(&buf[..ct], &mut plain)
+        .expect("snow opens");
+    assert_eq!(&plain[..len], b"ping");
+}
+
+#[cfg(feature = "post-quantum")]
+#[test]
+fn snow_ikpsk2_initiator_talks_to_us() {
+    let responder_kp = Keypair::from_secret(RESPONDER_SECRET);
+    let responder_public = *responder_kp.public();
+    let mut theirs = Builder::new(PSK2_PARAMS.parse().unwrap())
+        .local_private_key(&INITIATOR_SECRET)
+        .remote_public_key(&responder_public)
+        .prologue(PROLOGUE)
+        .psk(2, &PSK2)
+        .build_initiator()
+        .expect("snow initiator");
+    let mut ours = HandshakeState::responder_psk2(responder_kp, PROLOGUE);
+
+    let mut wire = [0u8; 1024];
+    let mut plain = [0u8; 1024];
+    let n = theirs
+        .write_message(b"hello", &mut wire)
+        .expect("snow writes 1");
+    let len = ours.read_message_1(&wire[..n], &mut plain).expect("read 1");
+    assert_eq!(&plain[..len], b"hello");
+
+    // Message 2 without the key is refused rather than written wrong.
+    assert!(ours
+        .write_message_2(&mut OsRng, b"", &mut [0u8; 256])
+        .is_err());
+
+    // That refusal must not have consumed anything: with the key supplied,
+    // the same state writes a message 2 snow accepts.
+    ours.set_psk(&PSK2).expect("psk");
+    let n = ours
+        .write_message_2(&mut OsRng, b"welcome", &mut wire)
+        .expect("write 2");
+    let len = theirs
+        .read_message(&wire[..n], &mut plain)
+        .expect("snow reads 2");
+    assert_eq!(&plain[..len], b"welcome");
+}
+
+#[cfg(feature = "post-quantum")]
+#[test]
+fn a_different_psk2_key_is_refused() {
+    let responder_public = *Keypair::from_secret(RESPONDER_SECRET).public();
+    let mut ours = HandshakeState::initiator_psk2(
+        Keypair::from_secret(INITIATOR_SECRET),
+        responder_public,
+        PROLOGUE,
+    );
+    let mut theirs = Builder::new(PSK2_PARAMS.parse().unwrap())
+        .local_private_key(&RESPONDER_SECRET)
+        .prologue(PROLOGUE)
+        .psk(2, &PSK2)
+        .build_responder()
+        .expect("snow responder");
+    let mut wire = [0u8; 1024];
+    let mut plain = [0u8; 1024];
+    let n = ours
+        .write_message_1(&mut OsRng, b"", &mut wire)
+        .expect("write 1");
+    theirs
+        .read_message(&wire[..n], &mut plain)
+        .expect("snow reads 1");
+    let n = theirs.write_message(b"", &mut wire).expect("snow writes 2");
+    ours.set_psk(&[0xa5; 32]).expect("psk");
+    assert!(ours.read_message_2(&wire[..n], &mut plain).is_err());
+}
+
+#[cfg(feature = "post-quantum")]
+#[test]
+fn ik_has_no_psk_to_set() {
+    let mut ours = HandshakeState::initiator(
+        Keypair::from_secret(INITIATOR_SECRET),
+        *Keypair::from_secret(RESPONDER_SECRET).public(),
+        PROLOGUE,
+    );
+    assert!(ours.set_psk(&PSK2).is_err());
+}

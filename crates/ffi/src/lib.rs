@@ -74,7 +74,7 @@ use core::panic::AssertUnwindSafe;
 use core::slice;
 use std::sync::Arc;
 
-use fectp_core::frame::HEADER_LEN;
+use fectp_core::frame::{HEADER_LEN, VERSION_2};
 use fectp_core::keys::{Keypair, PublicKey, StaticKey, DHLEN};
 use fectp_core::session::{Capabilities, Initiator, Responder, Session};
 use rand_core::OsRng;
@@ -98,6 +98,11 @@ pub const FECTP_ERR_TOO_LARGE: isize = -5;
 /// The host's key function reported a failure — the device was busy, locked or
 /// absent. The handshake it happened in is over, as with any other error.
 pub const FECTP_ERR_KEY: isize = -6;
+
+/// Protocol version 2: the handshake mixes ML-KEM-768 in alongside X25519.
+pub const FECTP_VERSION_2: u8 = VERSION_2;
+/// The length of a version-2 `KemKey` frame, which is always exactly this.
+pub const FECTP_KEM_KEY_FRAME_LEN: usize = fectp_core::session::KEM_KEY_FRAME_LEN;
 
 /// A long-term identity.
 ///
@@ -485,6 +490,43 @@ pub unsafe extern "C" fn fectp_initiator_new(
     session_id: u32,
     max_frame: u16,
 ) -> *mut fectp_initiator {
+    // SAFETY: the caller's guarantees are passed on unchanged.
+    unsafe { new_initiator(identity, peer_public, session_id, max_frame, false) }
+}
+
+/// Begins a version-2 handshake, which mixes ML-KEM-768 into the keys.
+///
+/// As [`fectp_initiator_new`], except that the opening flight is two frames:
+/// [`fectp_initiator_write_init`] and then [`fectp_initiator_write_kem_key`],
+/// sent together and resent together. A peer that does not speak version 2
+/// does not answer, and nothing falls back to version 1.
+///
+/// # Safety
+///
+/// As [`fectp_initiator_new`].
+#[no_mangle]
+pub unsafe extern "C" fn fectp_initiator_new_post_quantum(
+    identity: *const fectp_identity,
+    peer_public: *const u8,
+    session_id: u32,
+    max_frame: u16,
+) -> *mut fectp_initiator {
+    // SAFETY: the caller's guarantees are passed on unchanged.
+    unsafe { new_initiator(identity, peer_public, session_id, max_frame, true) }
+}
+
+/// The body of both initiator constructors.
+///
+/// # Safety
+///
+/// `identity` must be live and `peer_public` valid for reads of 32 bytes.
+unsafe fn new_initiator(
+    identity: *const fectp_identity,
+    peer_public: *const u8,
+    session_id: u32,
+    max_frame: u16,
+    post_quantum: bool,
+) -> *mut fectp_initiator {
     guard_ptr(|| {
         if identity.is_null() {
             return core::ptr::null_mut();
@@ -497,12 +539,13 @@ pub unsafe extern "C" fn fectp_initiator_new(
         };
         let mut remote = [0u8; DHLEN];
         remote.copy_from_slice(peer);
-        match Initiator::new(
-            identity.key(),
-            remote,
-            session_id,
-            Capabilities::minimal(max_frame),
-        ) {
+        let caps = Capabilities::minimal(max_frame);
+        let made = if post_quantum {
+            Initiator::post_quantum(identity.key(), remote, session_id, caps)
+        } else {
+            Initiator::new(identity.key(), remote, session_id, caps)
+        };
+        match made {
             Ok(inner) => Box::into_raw(Box::new(fectp_initiator { inner })),
             Err(_) => core::ptr::null_mut(),
         }
@@ -538,6 +581,40 @@ pub unsafe extern "C" fn fectp_initiator_write_init(
             return FECTP_ERR_NULL;
         };
         match initiator.inner.write_init(&mut OsRng, payload, out) {
+            Ok(n) => length(n),
+            Err(e) => code(&e),
+        }
+    })
+}
+
+/// Writes a version-2 handshake's second frame, the `KemKey`, to `out`.
+///
+/// Call after [`fectp_initiator_write_init`] and send both, in that order;
+/// on a retransmission, send both again. The frame is always
+/// [`FECTP_KEM_KEY_FRAME_LEN`] bytes and the same each time. Returns that
+/// length, or [`FECTP_ERR_PROTOCOL`] for a version-1 initiator or one whose
+/// opening frame has not been written.
+///
+/// # Safety
+///
+/// `initiator` must be live and `out` valid for writes of `out_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn fectp_initiator_write_kem_key(
+    initiator: *const fectp_initiator,
+    out: *mut u8,
+    out_len: usize,
+) -> isize {
+    guard(|| {
+        if initiator.is_null() {
+            return FECTP_ERR_NULL;
+        }
+        // SAFETY: the caller guarantees a live handle, read only here.
+        let initiator = unsafe { &*initiator };
+        // SAFETY: the caller guarantees the buffer.
+        let Some(out) = (unsafe { output(out, out_len) }) else {
+            return FECTP_ERR_NULL;
+        };
+        match initiator.inner.write_kem_key(out) {
             Ok(n) => length(n),
             Err(e) => code(&e),
         }
@@ -643,7 +720,10 @@ pub unsafe extern "C" fn fectp_responder_new(
 
 /// Reads an opening frame, writing any payload it carried to `out`.
 ///
-/// Returns that payload's length, or a negative code.
+/// Returns that payload's length, or a negative code. A version-2 frame reads
+/// successfully too: check [`fectp_responder_version`] next, since that
+/// handshake is not finished until its `KemKey` arrives. A responder that
+/// wants version 1 only discards a handshake that reports 2.
 ///
 /// # Safety
 ///
@@ -727,6 +807,119 @@ pub unsafe extern "C" fn fectp_responder_write_response(
     })
 }
 
+/// The protocol version of the opening frame this responder read: 1, or
+/// [`FECTP_VERSION_2`]. 1 until [`fectp_responder_read_init`] has succeeded.
+///
+/// A version-2 handshake is finished by
+/// [`fectp_responder_write_response_with_kem_key`], once its `KemKey` frame
+/// has arrived; [`fectp_responder_write_response`] refuses it. A negative
+/// return is [`FECTP_ERR_NULL`].
+///
+/// # Safety
+///
+/// `responder` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn fectp_responder_version(responder: *const fectp_responder) -> isize {
+    guard(|| {
+        if responder.is_null() {
+            return FECTP_ERR_NULL;
+        }
+        // SAFETY: the caller guarantees a live handle, read only here.
+        isize::from(unsafe { &*responder }.inner.version())
+    })
+}
+
+/// Whether `frame` is the `KemKey` this version-2 handshake is waiting for.
+///
+/// Returns 1 if it is and 0 if it is not — a stray, forged or stale frame,
+/// after which the real one may still arrive. It changes nothing, so ask it
+/// of every candidate before the consuming
+/// [`fectp_responder_write_response_with_kem_key`].
+///
+/// # Safety
+///
+/// `responder` must be live and `frame` valid for reads of `frame_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn fectp_responder_accepts_kem_key(
+    responder: *const fectp_responder,
+    frame: *const u8,
+    frame_len: usize,
+) -> isize {
+    guard(|| {
+        if responder.is_null() {
+            return FECTP_ERR_NULL;
+        }
+        // SAFETY: the caller guarantees a live handle, read only here.
+        let responder = unsafe { &*responder };
+        // SAFETY: the caller guarantees the buffer.
+        let Some(frame) = (unsafe { input(frame, frame_len) }) else {
+            return FECTP_ERR_NULL;
+        };
+        isize::from(responder.inner.accepts_kem_key(frame))
+    })
+}
+
+/// Writes a version-2 reply, answering `kem_key`, and produces a session.
+///
+/// **Consumes the responder** either way, as
+/// [`fectp_responder_write_response`] does, so check `kem_key` with
+/// [`fectp_responder_accepts_kem_key`] first. The reply is
+/// `RESPONDER_PQ_OVERHEAD` (1,158) bytes plus `payload`, which leaves 42
+/// bytes of payload in a 1,200-byte datagram.
+///
+/// # Safety
+///
+/// `responder` must point at a live handle produced here, `session` at a
+/// writable pointer, and the buffers must be valid for their lengths.
+#[no_mangle]
+pub unsafe extern "C" fn fectp_responder_write_response_with_kem_key(
+    responder: *mut *mut fectp_responder,
+    kem_key: *const u8,
+    kem_key_len: usize,
+    payload: *const u8,
+    payload_len: usize,
+    out: *mut u8,
+    out_len: usize,
+    session: *mut *mut fectp_session,
+) -> isize {
+    guard(|| {
+        if responder.is_null() || session.is_null() {
+            return FECTP_ERR_NULL;
+        }
+        // SAFETY: the caller guarantees a writable pointer-to-pointer.
+        let slot = unsafe { &mut *responder };
+        if slot.is_null() {
+            return FECTP_ERR_NULL;
+        }
+        // SAFETY: as in `write_response` — taken back to consume it, and the
+        // slot nulled at once so no second call can reach the same box.
+        let owned = unsafe { Box::from_raw(*slot) };
+        *slot = core::ptr::null_mut();
+
+        // SAFETY: the caller guarantees the buffers; the two inputs are
+        // read-only and `out` does not alias either.
+        let (Some(kem_key), Some(payload), Some(out)) = (
+            unsafe { input(kem_key, kem_key_len) },
+            unsafe { input(payload, payload_len) },
+            unsafe { output(out, out_len) },
+        ) else {
+            return FECTP_ERR_NULL;
+        };
+        match owned
+            .inner
+            .write_response_with_kem_key(&mut OsRng, kem_key, payload, out)
+        {
+            Ok((established, n)) => {
+                let handle = Box::into_raw(Box::new(fectp_session { inner: established }));
+                // SAFETY: the caller guarantees `session` is writable.
+                unsafe { *session = handle };
+                length(n)
+            }
+            Err(e) => code(&e),
+        }
+    })
+}
+
 /// Frees a responder abandoned before the handshake finished.
 ///
 /// # Safety
@@ -745,6 +938,24 @@ pub unsafe extern "C" fn fectp_responder_free(responder: *mut fectp_responder) {
 }
 
 // ───────────────────────────────────────────────────────────── session ────
+
+/// The protocol version this session was established in: 1, or
+/// [`FECTP_VERSION_2`] if its keys depend on ML-KEM-768 as well as X25519.
+/// A negative return is [`FECTP_ERR_NULL`].
+///
+/// # Safety
+///
+/// `session` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn fectp_session_version(session: *const fectp_session) -> isize {
+    guard(|| {
+        if session.is_null() {
+            return FECTP_ERR_NULL;
+        }
+        // SAFETY: the caller guarantees a live handle, read only here.
+        isize::from(unsafe { &*session }.inner.version())
+    })
+}
 
 /// Encrypts `payload` into a data frame, written to `out`.
 ///

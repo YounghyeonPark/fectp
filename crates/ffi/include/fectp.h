@@ -87,6 +87,11 @@ extern "C" {
 /* Public and secret keys are both 32 bytes. */
 #define FECTP_KEY_LEN 32
 
+/* Protocol version 2, whose handshake mixes ML-KEM-768 in with X25519. */
+#define FECTP_VERSION_2 2
+/* A version-2 KemKey frame is always exactly this long. */
+#define FECTP_KEM_KEY_FRAME_LEN 1198
+
 typedef struct fectp_identity fectp_identity;
 typedef struct fectp_initiator fectp_initiator;
 typedef struct fectp_responder fectp_responder;
@@ -158,10 +163,33 @@ fectp_initiator *fectp_initiator_new(const fectp_identity *identity,
                                      uint32_t session_id,
                                      uint16_t max_frame);
 
+/*
+ * Begins a version-2 handshake, which mixes ML-KEM-768 into the keys.
+ *
+ * As fectp_initiator_new(), but the opening flight is two frames:
+ * fectp_initiator_write_init() then fectp_initiator_write_kem_key(), sent
+ * together and resent together. A peer that does not speak version 2 does not
+ * answer, and nothing falls back to version 1. 0-RTT payload is limited to
+ * 1,050 bytes, and is protected by X25519 alone.
+ */
+fectp_initiator *fectp_initiator_new_post_quantum(const fectp_identity *identity,
+                                                  const uint8_t *peer_public,
+                                                  uint32_t session_id,
+                                                  uint16_t max_frame);
+
 /* Writes the opening frame, carrying `payload`, to `out`. Returns its length. */
 intptr_t fectp_initiator_write_init(fectp_initiator *initiator,
                                     const uint8_t *payload, size_t payload_len,
                                     uint8_t *out, size_t out_len);
+
+/*
+ * Writes a version-2 handshake's KemKey frame to `out`: always
+ * FECTP_KEM_KEY_FRAME_LEN bytes, the same each time. Call after
+ * fectp_initiator_write_init(). FECTP_ERR_PROTOCOL for a version-1 initiator
+ * or one whose opening frame has not been written.
+ */
+intptr_t fectp_initiator_write_kem_key(const fectp_initiator *initiator,
+                                       uint8_t *out, size_t out_len);
 
 /*
  * Reads the peer's reply and produces a session.
@@ -184,7 +212,11 @@ void fectp_initiator_free(fectp_initiator *initiator);
 fectp_responder *fectp_responder_new(const fectp_identity *identity,
                                      uint16_t max_frame);
 
-/* Reads an opening frame, writing any payload it carried to `out`. */
+/*
+ * Reads an opening frame, writing any payload it carried to `out`. A version-2
+ * frame reads successfully too: check fectp_responder_version() next, since
+ * that handshake is not finished until its KemKey arrives.
+ */
 intptr_t fectp_responder_read_init(fectp_responder *responder,
                                    const uint8_t *frame, size_t frame_len,
                                    uint8_t *out, size_t out_len);
@@ -199,10 +231,43 @@ intptr_t fectp_responder_write_response(fectp_responder **responder,
                                         uint8_t *out, size_t out_len,
                                         fectp_session **session);
 
+/*
+ * The version of the opening frame read: 1, or FECTP_VERSION_2. 1 until
+ * fectp_responder_read_init() succeeds. A version-2 handshake is finished by
+ * fectp_responder_write_response_with_kem_key(), which needs its KemKey frame;
+ * fectp_responder_write_response() refuses it.
+ */
+intptr_t fectp_responder_version(const fectp_responder *responder);
+
+/*
+ * 1 if `frame` is the KemKey this version-2 handshake is waiting for, 0 if not:
+ * a stray, forged or stale frame, after which the real one may still arrive.
+ * Changes nothing, so ask it of every candidate before the consuming call.
+ */
+intptr_t fectp_responder_accepts_kem_key(const fectp_responder *responder,
+                                         const uint8_t *frame, size_t frame_len);
+
+/*
+ * Writes a version-2 reply answering `kem_key`, carrying `payload`, and
+ * produces a session. The reply is 1,158 bytes plus `payload`, so 42 bytes of
+ * payload fit a 1,200-byte datagram.
+ *
+ * CONSUMES *responder, as fectp_responder_write_response() does: check
+ * `kem_key` with fectp_responder_accepts_kem_key() first.
+ */
+intptr_t fectp_responder_write_response_with_kem_key(fectp_responder **responder,
+                                                     const uint8_t *kem_key, size_t kem_key_len,
+                                                     const uint8_t *payload, size_t payload_len,
+                                                     uint8_t *out, size_t out_len,
+                                                     fectp_session **session);
+
 /* Frees a responder abandoned before the handshake finished. */
 void fectp_responder_free(fectp_responder *responder);
 
 /* ------------------------------------------------------------------ session */
+
+/* The version the session was established in: 1, or FECTP_VERSION_2. */
+intptr_t fectp_session_version(const fectp_session *session);
 
 /* Encrypts `payload` into a data frame at `out`. Returns the frame's length. */
 intptr_t fectp_session_seal(fectp_session *session,

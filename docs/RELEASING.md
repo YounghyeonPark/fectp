@@ -38,13 +38,14 @@ is the one thing here that cannot be undone at all.
 Two version numbers exist here and they are not the same thing. Conflating them
 is the mistake this section is for.
 
-**The wire version is 1**, in the high nibble of every frame header, and a
-receiver MUST reject a frame whose version it does not implement (SPEC §1.1).
+**The wire versions are 1 and, since 0.4.0, 2** ([SPEC-v2.md](SPEC-v2.md),
+D90), in the high nibble of every frame header, and a receiver MUST reject a
+frame whose version it does not implement (SPEC §1.1).
 The cipher suite and both handshake patterns are fixed per wire version and are
 not negotiated. So two peers interoperate if they implement the same wire
 version, whatever crate versions they were built from — and a peer built from
-`fectp` 0.1.0 will talk to one built from 0.9.0 as long as the wire version has
-not moved.
+`fectp` 0.1.0 will talk to one built from 0.9.0 as long as they share a wire
+version.
 
 **The crate version is `0.x`**, and under Cargo's rules a `0.x` crate may
 break its Rust API in any release that changes the minor number. That is what
@@ -68,19 +69,22 @@ The two move independently, in one direction only:
   it (§6). That is what the `RELIABLE` and `ZSTD` flags are. This list used to
   say there was "no negotiation and no capability bit" at all, which the
   capability block contradicts.
-- **A wire version bump is not backwards compatible by construction.** Peers on
-  version 1 and version 2 do not interoperate at all; they reject each other's
-  frames. Anything shipping that would need both implemented side by side, and
-  nothing here does that today.
+- **A wire version bump is not backwards compatible by construction.** A peer
+  that speaks only version 1 and one that speaks only version 2 do not
+  interoperate at all; they reject each other's frames. That is why 0.4 ships
+  both side by side, answers both by default, and connects in version 2 only
+  when asked.
 
 What else is a compatibility surface, stated so it is not discovered:
 
-- **The MSRV is 1.85**, declared as `rust-version` and built in CI. Raising it
-  is a minor-version change, not a patch.
-- **Cargo features are API.** `fectp/compress` and `fectp-core/std` are both
-  off by default; removing or renaming either breaks a caller as surely as
+- **The MSRV is 1.87** (0.3.x: 1.85), declared as `rust-version` and built
+  in CI. Raising it is a minor-version change, not a patch.
+- **Cargo features are API.** `fectp/compress`, `fectp-core/std` and
+  `fectp-core/post-quantum` are all off by default (`fectp` turns the last
+  on for itself); removing or renaming any breaks a caller as surely as
   removing a function.
-- **`docs/test-vectors.txt` is part of the wire contract**, not of the crate.
+- **`docs/test-vectors.txt` and `docs/test-vectors-v2.txt` are part of the
+  wire contract**, not of the crate.
   A release that changed a byte in it without changing the wire version would
   be a bug in the release, and `tests/vectors.rs` is what makes that loud.
 

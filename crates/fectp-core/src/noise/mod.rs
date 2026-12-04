@@ -31,6 +31,13 @@ pub use symmetric::SymmetricState;
 /// The full Noise protocol name for the initial handshake.
 pub const PROTOCOL_NAME: &[u8] = b"Noise_IK_25519_ChaChaPoly_BLAKE2s";
 
+/// The Noise protocol name for version 2's full handshake.
+///
+/// `IK` with the ML-KEM-768 shared secret mixed in at the end of message 2 as
+/// a pre-shared key. The pattern is WireGuard's; the key in its `psk` slot is
+/// what makes a recording of the session useless to a quantum computer.
+pub const PQ_PROTOCOL_NAME: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
+
 /// The Noise protocol name for resumption.
 ///
 /// `NNpsk0` authenticates from a pre-shared key established by a previous

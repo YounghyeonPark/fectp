@@ -133,7 +133,10 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(s: &str) -> Vec<u8> {
-    assert!(s.len() % 2 == 0, "hex string has an odd length: {s}");
+    assert!(
+        s.len().is_multiple_of(2),
+        "hex string has an odd length: {s}"
+    );
     (0..s.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex digit"))
@@ -385,6 +388,7 @@ fn frame_type_name(frame_type: FrameType) -> &'static str {
         FrameType::ResumeResponse => "resume-response",
         FrameType::PathChallenge => "path-challenge",
         FrameType::PathResponse => "path-response",
+        FrameType::KemKey => "kem-key",
     }
 }
 
@@ -398,6 +402,7 @@ fn frame_type_from_name(name: &str) -> FrameType {
         "resume-init" => FrameType::ResumeInit,
         "resume-response" => FrameType::ResumeResponse,
         "path-challenge" => FrameType::PathChallenge,
+        "kem-key" => FrameType::KemKey,
         "path-response" => FrameType::PathResponse,
         other => panic!("the file names a frame type this build does not have: {other}"),
     }

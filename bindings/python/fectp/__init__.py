@@ -57,9 +57,15 @@ __all__ = [
     "Responder",
     "Session",
     "KEY_LEN",
+    "VERSION_2",
+    "KEM_KEY_FRAME_LEN",
 ]
 
 KEY_LEN = 32
+# Protocol version 2, whose handshake mixes ML-KEM-768 in with X25519.
+VERSION_2 = 2
+# A version-2 KemKey frame is always exactly this long.
+KEM_KEY_FRAME_LEN = 1198
 
 _OK = 0
 _ERR_NULL = -1
@@ -169,6 +175,10 @@ def _bind() -> ctypes.CDLL:
 
     lib.fectp_initiator_new.restype = c_void_p
     lib.fectp_initiator_new.argtypes = [c_void_p, u8p, c_uint32, c_uint16]
+    lib.fectp_initiator_new_post_quantum.restype = c_void_p
+    lib.fectp_initiator_new_post_quantum.argtypes = [c_void_p, u8p, c_uint32, c_uint16]
+    lib.fectp_initiator_write_kem_key.restype = c_ssize_t
+    lib.fectp_initiator_write_kem_key.argtypes = [c_void_p, u8p, c_size_t]
     lib.fectp_initiator_write_init.restype = c_ssize_t
     lib.fectp_initiator_write_init.argtypes = [c_void_p, u8p, c_size_t, u8p, c_size_t]
     lib.fectp_initiator_read_response.restype = c_ssize_t
@@ -186,6 +196,14 @@ def _bind() -> ctypes.CDLL:
     lib.fectp_responder_write_response.argtypes = [
         POINTER(c_void_p), u8p, c_size_t, u8p, c_size_t, POINTER(c_void_p),
     ]
+    lib.fectp_responder_version.restype = c_ssize_t
+    lib.fectp_responder_version.argtypes = [c_void_p]
+    lib.fectp_responder_accepts_kem_key.restype = c_ssize_t
+    lib.fectp_responder_accepts_kem_key.argtypes = [c_void_p, u8p, c_size_t]
+    lib.fectp_responder_write_response_with_kem_key.restype = c_ssize_t
+    lib.fectp_responder_write_response_with_kem_key.argtypes = [
+        POINTER(c_void_p), u8p, c_size_t, u8p, c_size_t, u8p, c_size_t, POINTER(c_void_p)
+    ]
     lib.fectp_responder_free.restype = None
     lib.fectp_responder_free.argtypes = [c_void_p]
 
@@ -193,6 +211,8 @@ def _bind() -> ctypes.CDLL:
     lib.fectp_session_seal.argtypes = [c_void_p, u8p, c_size_t, u8p, c_size_t]
     lib.fectp_session_open.restype = c_ssize_t
     lib.fectp_session_open.argtypes = [c_void_p, u8p, c_size_t, u8p, c_size_t]
+    lib.fectp_session_version.restype = c_ssize_t
+    lib.fectp_session_version.argtypes = [c_void_p]
     lib.fectp_session_free.restype = None
     lib.fectp_session_free.argtypes = [c_void_p]
     return lib
@@ -394,6 +414,11 @@ class Session(_Handle):
     def __init__(self, ptr):
         super().__init__(ptr, _lib.fectp_session_free)
 
+    @property
+    def version(self) -> int:
+        """1, or :data:`VERSION_2` if the keys depend on ML-KEM-768 too."""
+        return _check(_lib.fectp_session_version(self.raw))
+
     def seal(self, payload: bytes) -> bytes:
         """Encrypts `payload` into a frame to put on the wire."""
         data, length = _as_input(payload)
@@ -414,16 +439,42 @@ class Session(_Handle):
 
 
 class Initiator(_Handle):
-    """The side that starts a handshake."""
+    """The side that starts a handshake.
 
-    def __init__(self, identity: Identity, peer_public: bytes, session_id: int, max_frame: int = 1200):
+    With ``post_quantum=True`` it speaks protocol version 2, which mixes
+    ML-KEM-768 into the keys. The opening flight is then two frames —
+    :meth:`write_init` and :meth:`write_kem_key` — sent together and resent
+    together. A peer that does not speak version 2 does not answer, and
+    nothing falls back to version 1.
+    """
+
+    def __init__(
+        self,
+        identity: Identity,
+        peer_public: bytes,
+        session_id: int,
+        max_frame: int = 1200,
+        post_quantum: bool = False,
+    ):
         if len(peer_public) != KEY_LEN:
             raise ValueError(f"a public key is {KEY_LEN} bytes, not {len(peer_public)}")
         peer, _ = _as_input(peer_public)
+        new = _lib.fectp_initiator_new_post_quantum if post_quantum else _lib.fectp_initiator_new
         super().__init__(
-            _lib.fectp_initiator_new(identity.raw, peer, session_id, max_frame),
+            new(identity.raw, peer, session_id, max_frame),
             _lib.fectp_initiator_free,
         )
+
+    def write_kem_key(self) -> bytes:
+        """A version-2 handshake's second frame, after :meth:`write_init`.
+
+        Always :data:`KEM_KEY_FRAME_LEN` bytes, the same each time. Raises
+        :class:`ProtocolError` for a version-1 initiator, or before the opening
+        frame has been written.
+        """
+        out = _buffer(KEM_KEY_FRAME_LEN)
+        n = _check(_lib.fectp_initiator_write_kem_key(self.raw, out, len(out)))
+        return bytes(out[:n])
 
     def write_init(self, payload: bytes = b"") -> bytes:
         """The opening frame, carrying `payload` inside the handshake."""
@@ -466,10 +517,57 @@ class Responder(_Handle):
         n = _check(_lib.fectp_responder_read_init(self.raw, data, length, out, len(out)))
         return bytes(out[:n])
 
+    @property
+    def version(self) -> int:
+        """The version of the opening frame read: 1, or :data:`VERSION_2`.
+
+        A version-2 handshake is finished by :meth:`write_response_with_kem_key`
+        once its KemKey frame has arrived; :meth:`write_response` refuses it.
+        """
+        return _check(_lib.fectp_responder_version(self.raw))
+
+    def accepts_kem_key(self, frame: bytes) -> bool:
+        """Whether `frame` is the KemKey this version-2 handshake waits for.
+
+        Changes nothing: on ``False`` — a stray, forged or stale frame — keep
+        waiting, since the real one may still arrive.
+        """
+        data, length = _as_input(frame)
+        return _check(_lib.fectp_responder_accepts_kem_key(self.raw, data, length)) == 1
+
+    def write_response_with_kem_key(
+        self, kem_key: bytes, payload: bytes = b""
+    ) -> tuple[Session, bytes]:
+        """The version-2 reply, answering `kem_key`.
+
+        **Consumes this responder**, so check `kem_key` with
+        :meth:`accepts_kem_key` first. The reply is 1,158 bytes plus
+        `payload`: 42 bytes of payload fit a 1,200-byte datagram.
+        """
+        slot = c_void_p(self.take().value)
+        session = c_void_p()
+        key, key_length = _as_input(kem_key)
+        data, length = _as_input(payload)
+        out = _buffer()
+        n = _check(
+            _lib.fectp_responder_write_response_with_kem_key(
+                ctypes.byref(slot),
+                key,
+                key_length,
+                data,
+                length,
+                out,
+                len(out),
+                ctypes.byref(session),
+            )
+        )
+        return Session(session.value), bytes(out[:n])
+
     def write_response(self, payload: bytes = b"") -> tuple[Session, bytes]:
         """The reply, returning the session and the frame to send.
 
         **Consumes this responder**, as :meth:`Initiator.read_response` does.
+        Version 1 only: see :attr:`version`.
         """
         slot = c_void_p(self.take().value)
         session = c_void_p()

@@ -62,6 +62,10 @@ NOISE = {
 # Absent-claims whose words appear in a public name for an unrelated reason.
 # Each entry is a claim phrase and why the match is not a contradiction.
 ALLOWED = {
+    "post-quantum authentication":
+        "`post` and `quantum` match PostQuantum and connect_post_quantum, "
+        "which protect session keys against a recording (D90); what is absent "
+        "is post-quantum identities.",
     "when and what to probe":
         "`probe` matches CAP_PMTU_PROBE, the capability for the probe frame "
         "that SPEC 5.8.7 does specify; what section 10 leaves open is the "

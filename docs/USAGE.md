@@ -576,6 +576,56 @@ let conn = match Connection::resume(addr, &ticket, &server_public) {
 Resumption keeps forward secrecy — fresh ephemerals are still exchanged — but
 the ticket is key material. Store it as carefully as the identity secret.
 
+## Against a recording opened later
+
+A session recorded today opens to anyone who can later solve X25519, which a
+large enough quantum computer would. Version 2 of the protocol mixes
+ML-KEM-768 into the handshake, so a recording stays closed unless ML-KEM falls
+too:
+
+```rust
+let conn = Connection::connect_post_quantum(addr, &server_public, &identity, &[])?;
+assert!(conn.is_post_quantum()?);
+```
+
+On an `Endpoint`, the setting covers both directions:
+
+```rust
+server.set_post_quantum(fectp::PostQuantum::Require)?; // answers version 2 only
+```
+
+`Accept`, the default, answers both versions and connects in version 1;
+`Connect` connects in version 2; `Off` neither connects in it nor answers it.
+
+**What it costs.** The opening flight is two datagrams, and the server's
+handshake reply has room for 42 bytes rather than 1,130, because the ML-KEM
+ciphertext takes the rest — `set_handshake_reply` refuses more while version 2
+is answered. Data sent with the handshake is sealed before ML-KEM has run, so
+it is protected by X25519 alone; send it in a resumed session instead if it
+matters.
+
+**What it does not do.** Identities are still X25519 keys, so this protects
+what was recorded, not who you are talking to. A 0.3 peer never answers
+version 2, and nothing falls back to version 1 — a fallback an attacker could
+trigger by dropping packets would be a downgrade — so turn it on where you know
+the peer is 0.4. Pre-shared-key mode does not need it: a secret with 32 random
+bytes or more is already mixed into every session key.
+
+**A ticket keeps its version.** Store `ticket.version()` with the key and
+rebuild it with `Ticket::from_key_and_version`, or the resumption asks for
+version 1 and the server refuses it:
+
+```rust
+let ticket = conn.resumption_ticket().expect("encrypted");
+let (key, version) = (*ticket.key(), ticket.version());
+save_to_flash(&key);
+let later = Ticket::from_key_and_version(load_from_flash(), version)?;
+```
+
+It does not fit a microcontroller with 32 KiB of RAM: ML-KEM needs 32–63 KB of
+stack for one operation. `fectp-core` leaves it out unless its `post-quantum`
+feature is on.
+
 ## Peers, not clients and servers
 
 `Endpoint` binds one socket and uses it **both** to accept connections and to
@@ -930,7 +980,7 @@ one for `thumbv7em-none-eabihf` with LTO and `--gc-sections`:
 
 | | |
 |---|---|
-| flash | **23.3 KiB**, handshake, session and codec included |
+| flash | **23.8 KiB**, handshake, session and codec included; 39.5 KiB with `post-quantum` |
 | RAM, session state | 358 bytes, or 1,414 with reliable delivery |
 | RAM, buffers | the caller's — 2,400 bytes for send and receive at the default frame size |
 

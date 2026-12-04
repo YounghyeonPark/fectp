@@ -209,7 +209,8 @@ jobs:
         working-directory: bindings/typescript
 
   # `crates/footprint` is deliberately outside the workspace, so nothing above
-  # builds it. It is also the only evidence for the 23.3 KiB the README claims.
+  # builds it. It is also the only evidence for the 23.8 KiB the README claims,
+  # and for what the `post-quantum` feature adds to it.
   footprint:
     name: microcontroller image
     runs-on: ubuntu-latest
@@ -225,19 +226,26 @@ jobs:
       - name: measure it
         working-directory: crates/footprint
         run: python3 size.py
+      - name: build and measure it with version 2's handshake
+        working-directory: crates/footprint
+        run: |
+          cargo build --release --target thumbv7em-none-eabihf --features post-quantum
+          python3 size.py
 
-  # The crates declare rust-version = 1.85. A declared minimum nobody builds is
+  # The crates declare rust-version = 1.87, which ml-kem 0.3.4 and
+  # module-lattice set for the post-quantum handshake. A declared minimum nobody builds is
   # a guess — this one was already wrong across the whole workspace, because the
   # bench harness pulls in rcgen and therefore `time`, which needs 1.88. The
   # claim that matters is about the crates someone would depend on, so those are
   # what this checks.
   msrv:
-    name: minimum supported Rust (1.85)
+    name: minimum supported Rust (1.87)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.85
+      - uses: dtolnay/rust-toolchain@1.87
       - uses: Swatinem/rust-cache@v2
       - run: cargo check -p fectp-core --all-targets
+      - run: cargo check -p fectp-core --all-targets --features post-quantum
       - run: cargo check -p fectp --all-targets
       - run: cargo check -p fectp --all-targets --features compress

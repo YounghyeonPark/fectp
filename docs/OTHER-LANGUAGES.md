@@ -120,7 +120,7 @@ reintroduces exactly what the core excludes, and the memory-safety argument
 covers the protocol but not the doorway.
 
 Unavoidable. What narrows it is that `crates/ffi` is the only place in this
-workspace where that happens, it is 847 lines with 37 `unsafe` blocks, and CI runs its tests under Miri
+workspace where that happens, it is 1058 lines with 51 `unsafe` blocks, and CI runs its tests under Miri
 — which sees undefined behaviour the tests cannot, because a fault that changes
 no answer passes every one of them (D72). A hand-written binding in another
 language has none of that, which is the argument for going through this crate
@@ -130,7 +130,7 @@ rather than around it.
 
 Inside Rust an invariant violation is a panic: catchable, or at worst one
 thread's problem. Unwinding out of an `extern "C"` function **aborts the
-process** (Rust 1.81 and later; the minimum here is 1.85).
+process** (Rust 1.81 and later; the minimum here is 1.87).
 
 `fectp` has eight `expect` sites outside its tests, and `fectp-core` one. All
 are invariant assertions rather than input-driven, but a binding turns any

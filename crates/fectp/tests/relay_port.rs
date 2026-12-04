@@ -332,7 +332,7 @@ fn a_relay_forwards_no_faster_than_its_cap() {
         x.send_to(&chunk, port_x).expect("send");
         sent += chunk.len();
         // Paced enough that loopback's own buffers are not what limits it.
-        if sent % (64 * 1000) == 0 {
+        if sent.is_multiple_of(64 * 1000) {
             thread::sleep(Duration::from_millis(5));
         }
     }

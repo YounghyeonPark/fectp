@@ -5,7 +5,7 @@ version.workspace = true
 edition.workspace = true
 # Not the workspace value: rcgen, used to make certificates for the
 # TLS comparison, pulls in `time`, which needs 1.88. The published
-# crates still build on 1.85; this harness is a development tool.
+# crates still build on 1.87; this harness is a development tool.
 rust-version = "1.88"
 license.workspace = true
 publish = false

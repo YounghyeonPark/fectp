@@ -13,13 +13,15 @@ This crate links a real image and measures what survives.
 ```bash
 cargo build --release && python size.py
 cargo build --release --features baseline && python size.py   # the same image, protocol removed
+cargo build --release --features post-quantum && python size.py   # version 2's handshake instead
 ```
 
 | | flash |
 |---|---|
-| full protocol | 23,982 bytes |
+| full protocol | 24,404 bytes |
 | baseline | 36 bytes |
-| **FECTP** | **23,946 bytes (23.4 KiB)** |
+| **FECTP** | **24,368 bytes (23.8 KiB)** |
+| with `post-quantum` | 40,464 bytes; ML-KEM-768 adds 16,060 (15.7 KiB) |
 
 The estimate was five times too pessimistic.
 
@@ -30,6 +32,18 @@ keys too, and 23,946 since D76 made the long-term key a trait so a secure
 element can hold it. Fifty bytes for that last one — the error paths a
 fallible Diffie-Hellman needs — on a part where the whole protocol is 9% of the
 flash.
+
+Version 2 (D90) moved it again, and the compiler moved too. The same commit
+before version 2 measures 23,908 on rustc 1.100 rather than the 23,946 above,
+so version 2's cost in an image without the feature is 460 bytes: the protocol
+version every frame and ticket now carries and checks. A first cut cost 1,122,
+because the `IKpsk2` processing was compiled in and only switched off at run
+time; it is now behind the feature and folds away.
+
+The `post-quantum` image measures **flash only**. ML-KEM-768 needs 32–63 KB of
+stack for one operation, more than the 32 KiB of RAM this image's part has,
+so it links but would not run there. That is why the feature is off by
+default.
 
 ## How it is measured
 

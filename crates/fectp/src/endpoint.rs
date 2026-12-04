@@ -52,11 +52,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
-use fectp_core::frame::{FrameType, Header, HEADER_LEN};
+use fectp_core::frame::{FrameType, Header, HEADER_LEN, VERSION};
 use fectp_core::reliability::{Rto, MAX_RTO_MS};
 use fectp_core::session::{
     preshared_key, Initiator, Responder, ResumeInitiator, ResumeResponder, ResumptionTicket,
-    Session, INITIATOR_OVERHEAD, PATH_TOKEN_LEN, RESPONDER_OVERHEAD,
+    Session, INITIATOR_OVERHEAD, INITIATOR_PQ_OVERHEAD, KEM_KEY_FRAME_LEN, PATH_TOKEN_LEN,
+    RESPONDER_OVERHEAD, RESPONDER_PQ_OVERHEAD,
 };
 use fectp_core::PublicKey;
 use rand_core::{OsRng, RngCore};
@@ -260,6 +261,11 @@ const HANDSHAKE_REPLIES: u8 = 8;
 /// fleet of devices that wake, report and sleep, which is the traffic this
 /// protocol is written for, long before it inconvenienced anybody hostile.
 ///
+/// A version-2 handshake costs the responder about a third more than a
+/// version-1 one — measured at 210 µs against 159 in release, ML-KEM
+/// encapsulation included — and is charged the same, so at the default this
+/// is about 11% of a core rather than 8%. Still well under the fifth.
+///
 /// Resumption and pre-shared-key handshakes are a quarter of the work and are
 /// charged the same, so the ceiling is more conservative for them than for the
 /// case it was sized against.
@@ -345,6 +351,87 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Shortest gap between challenges to the same unproved address.
 const PROBE_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Which protocol versions an endpoint speaks in public-key mode.
+///
+/// Version 2 mixes ML-KEM-768 into the full handshake, so a recording of the
+/// session cannot be opened later by solving X25519 alone
+/// (`docs/SPEC-v2.md`). It is not negotiated: an initiator speaks one
+/// version to a peer, and a peer that does not speak it never answers. So the
+/// choice is two choices — which version to connect in, and which to answer —
+/// and these are the combinations that make sense.
+///
+/// Pre-shared-key mode is unaffected: its handshake already mixes the secret
+/// into every key, which a quantum computer does not get past if the secret
+/// has real entropy, and it stays version 1 under every setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PostQuantum {
+    /// Connects in version 1, and answers version 1 only — what 0.3 did.
+    Off,
+    /// Connects in version 1, and answers both. The default, so that an
+    /// upgraded server still serves 0.3 clients and its upgraded clients can
+    /// be moved to version 2 one at a time.
+    #[default]
+    Accept,
+    /// Connects in version 2, and answers both. A peer that answers only
+    /// version 1 is never reached — there is no fallback, because a fallback
+    /// an attacker could trigger by dropping frames would be a downgrade.
+    Connect,
+    /// Connects in version 2, and answers version 2 only: a version-1
+    /// handshake or resumption is ignored as though it were not addressed
+    /// here.
+    Require,
+}
+
+impl PostQuantum {
+    fn connects_v2(self) -> bool {
+        matches!(self, PostQuantum::Connect | PostQuantum::Require)
+    }
+
+    fn answers(self, version: u8) -> bool {
+        match self {
+            PostQuantum::Off => version == fectp_core::frame::VERSION,
+            PostQuantum::Accept | PostQuantum::Connect => true,
+            PostQuantum::Require => version == fectp_core::frame::VERSION_2,
+        }
+    }
+}
+
+/// Version-2 handshakes this endpoint is answering and holds between their two
+/// opening frames, at most.
+///
+/// Each one has authenticated its `HandshakeInit` — two Diffie-Hellman
+/// operations spent, under the same per-second budget as every handshake —
+/// and is waiting for the `KemKey` it committed to. Bounded because a peer
+/// can stop after the first frame; the oldest goes first, except that one IP
+/// address holds at most [`MAX_PENDING_KEM_KEYS_PER_IP`] and makes room among
+/// its own.
+///
+/// What this cannot stop is many addresses: they could push an honest entry
+/// out, but only at [`MAX_HANDSHAKES_PER_SECOND`], which takes about a
+/// hundred milliseconds for the whole table, against the millisecond an
+/// honest `KemKey` normally trails its `HandshakeInit` by. An entry pushed out
+/// is let back in by the initiator's next retransmission.
+pub const MAX_PENDING_KEM_KEYS: usize = 64;
+
+/// How many of [`MAX_PENDING_KEM_KEYS`] one IP address may hold, whatever
+/// ports it uses.
+pub const MAX_PENDING_KEM_KEYS_PER_IP: usize = 8;
+
+/// How long a version-2 handshake waits for its `KemKey` before it is dropped.
+///
+/// The initiator sends the two frames together and resends both, so the
+/// second is normally a millisecond behind the first. This covers the
+/// initiator's whole retransmission schedule with room to spare.
+pub const KEM_KEY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A version-2 handshake answered as far as message 1, waiting for its
+/// `KemKey`.
+struct PendingKem {
+    responder: Box<Responder<SharedKey>>,
+    zero_rtt: Vec<u8>,
+    since: Instant,
+}
+
 /// A handshake this endpoint started, waiting for its reply.
 enum Handshake {
     Full(Box<Initiator<SharedKey>>),
@@ -359,6 +446,9 @@ struct Outbound {
     session_id: u32,
     /// The opening frame, kept so it can be sent again if the reply is lost.
     frame: Vec<u8>,
+    /// The `KemKey` frame that follows it in version 2, sent and resent with
+    /// it.
+    kem_key: Option<Vec<u8>>,
     next_attempt: Instant,
     attempts: u8,
     /// When the first attempt left, for the round-trip measurement and for the
@@ -487,6 +577,11 @@ pub struct Endpoint {
     epoch: Instant,
     /// This endpoint as a client of a rendezvous, if it is one.
     rv: ClientState,
+    /// Which versions this endpoint connects in and answers.
+    post_quantum: PostQuantum,
+    /// Version-2 handshakes waiting for their `KemKey`, by address and
+    /// session identifier.
+    pending_kem: HashMap<(SocketAddr, u32), PendingKem>,
 }
 
 /// Sends one datagram, treating "nobody is listening there" as ordinary.
@@ -654,6 +749,8 @@ impl Endpoint {
             queueing: 0,
             max_peers: MAX_PEERS,
             handshake_reply: Vec::new(),
+            post_quantum: PostQuantum::default(),
+            pending_kem: HashMap::new(),
             keepalive: None,
             peer_timeout: None,
             outbound: HashMap::new(),
@@ -1342,17 +1439,29 @@ impl Endpoint {
         let addr = crate::resolve(addr)?;
         let session_id = OsRng.next_u32();
         let caps = local_capabilities();
+        let pq = self.post_quantum.connects_v2();
         let overhead = match &self.mode {
+            Mode::PublicKey(_) if pq => INITIATOR_PQ_OVERHEAD,
             Mode::PublicKey(_) => INITIATOR_OVERHEAD,
             Mode::Psk(_) => ResumeInitiator::OVERHEAD,
         };
         let mut frame = crate::opening_frame(crate::udp::handshake_datagram(), overhead, zero_rtt)?;
 
+        let mut kem_key = None;
         let (handshake, len) = match &self.mode {
             Mode::PublicKey(key) => {
                 let peer = peer_public.ok_or(Error::MissingPeerKey)?;
-                let mut initiator = Initiator::new(key.clone(), *peer, session_id, caps)?;
+                let mut initiator = if pq {
+                    Initiator::post_quantum(key.clone(), *peer, session_id, caps)?
+                } else {
+                    Initiator::new(key.clone(), *peer, session_id, caps)?
+                };
                 let len = initiator.write_init(&mut OsRng, zero_rtt, &mut frame)?;
+                if pq {
+                    let mut second = vec![0u8; KEM_KEY_FRAME_LEN];
+                    initiator.write_kem_key(&mut second)?;
+                    kem_key = Some(second);
+                }
                 (Handshake::Full(Box::new(initiator)), len)
             }
             Mode::Psk(psk) => {
@@ -1364,6 +1473,9 @@ impl Endpoint {
         };
         frame.truncate(len);
         send_datagram(&*self.socket, &frame, addr)?;
+        if let Some(second) = &kem_key {
+            send_datagram(&*self.socket, second, addr)?;
+        }
 
         let peer_id = PeerId(self.next_id);
         self.next_id += 1;
@@ -1377,6 +1489,7 @@ impl Endpoint {
                 addr,
                 session_id,
                 frame,
+                kem_key,
                 next_attempt,
                 attempts: 1,
                 first_sent: sent_at,
@@ -1648,14 +1761,36 @@ impl Endpoint {
             return Ok(None);
         };
 
+        // An opening frame in a version this endpoint does not answer is not
+        // addressed here. Only opening frames: a session that exists was
+        // opened in a version this endpoint chose, and its traffic is its own.
+        let opening = matches!(
+            header.frame_type,
+            FrameType::HandshakeInit | FrameType::ResumeInit | FrameType::KemKey
+        );
+        if opening
+            && matches!(self.mode, Mode::PublicKey(_))
+            && !self.post_quantum.answers(header.version)
+        {
+            return Ok(None);
+        }
+
+        // A version-2 handshake already answered as far as its first frame is
+        // waiting for its second. The first again is the initiator resending
+        // both; the second will follow it.
+        if header.frame_type == FrameType::HandshakeInit
+            && self
+                .pending_kem
+                .get(&(from, header.session_id))
+                .is_some_and(|p| p.since.elapsed() < KEM_KEY_TIMEOUT)
+        {
+            return Ok(None);
+        }
+
         // Each mode accepts only its own opening frames. A peer speaking a
         // different mode is simply not understood, which is what makes the
         // choice unnegotiable.
-        if matches!(
-            header.frame_type,
-            FrameType::HandshakeInit | FrameType::ResumeInit
-        ) && self.repeat_handshake(from, header.session_id)?
-        {
+        if opening && self.repeat_handshake(from, &header, n)? {
             return Ok(None);
         }
 
@@ -1673,7 +1808,13 @@ impl Endpoint {
 
         match (header.frame_type, &self.mode) {
             (FrameType::HandshakeInit, Mode::PublicKey(_)) => {
-                self.accept_full(n, from).map(Some).or(Ok(None))
+                self.accept_full(n, from).or(Ok(None))
+            }
+            // Not rate-limited again: the budget was spent on the
+            // `HandshakeInit` it follows, and nothing is done for one that
+            // follows nothing.
+            (FrameType::KemKey, Mode::PublicKey(_)) => {
+                self.accept_kem_key(n, from, header.session_id).or(Ok(None))
             }
             (FrameType::ResumeInit, Mode::PublicKey(_) | Mode::Psk(_)) => {
                 self.accept_resumed(n, from).map(Some).or(Ok(None))
@@ -2018,7 +2159,7 @@ impl Endpoint {
         ))
     }
 
-    fn accept_full(&mut self, n: usize, from: SocketAddr) -> Result<Event> {
+    fn accept_full(&mut self, n: usize, from: SocketAddr) -> Result<Option<Event>> {
         let Mode::PublicKey(key) = &self.mode else {
             return Err(Error::Handshake);
         };
@@ -2026,6 +2167,13 @@ impl Endpoint {
         let mut staging = vec![0u8; self.rx.len()];
         let len = responder.read_init(&self.rx[..n], &mut staging)?;
         let zero_rtt = staging[..len].to_vec();
+
+        // Version 2: nothing to answer until the `KemKey` arrives. What is
+        // held is a handshake that has authenticated, never bytes on their own.
+        if responder.version() == fectp_core::frame::VERSION_2 {
+            self.hold_for_kem_key(from, responder.session_id(), responder, zero_rtt);
+            return Ok(None);
+        }
 
         let reply = core::mem::take(&mut self.handshake_reply);
         let written = responder.write_response(&mut OsRng, &reply, &mut self.tx);
@@ -2035,7 +2183,100 @@ impl Endpoint {
         let reply = self.tx[..sent].to_vec();
         let event = self.register(session, from, zero_rtt, false);
         self.remember_reply(&event, reply);
-        Ok(event)
+        Ok(Some(event))
+    }
+
+    /// Files a version-2 handshake to wait for its `KemKey`.
+    fn hold_for_kem_key(
+        &mut self,
+        from: SocketAddr,
+        session_id: u32,
+        responder: Responder<SharedKey>,
+        zero_rtt: Vec<u8>,
+    ) {
+        let now = Instant::now();
+        self.expire_pending_kem(now);
+        // One address — any number of ports — gets a few places, and makes
+        // room among its own. Otherwise whoever sends the most opening frames
+        // owns the newest entries and decides which honest one goes first.
+        let ip = from.ip();
+        let from_here = self
+            .pending_kem
+            .keys()
+            .filter(|(addr, _)| addr.ip() == ip)
+            .count();
+        let full = from_here >= MAX_PENDING_KEM_KEYS_PER_IP
+            || self.pending_kem.len() >= MAX_PENDING_KEM_KEYS;
+        if full {
+            let oldest = self
+                .pending_kem
+                .iter()
+                .filter(|((addr, _), _)| from_here < MAX_PENDING_KEM_KEYS_PER_IP || addr.ip() == ip)
+                .min_by_key(|(_, p)| p.since)
+                .map(|(k, _)| *k);
+            if let Some(oldest) = oldest {
+                self.pending_kem.remove(&oldest);
+            }
+        }
+        self.pending_kem.insert(
+            (from, session_id),
+            PendingKem {
+                responder: Box::new(responder),
+                zero_rtt,
+                since: now,
+            },
+        );
+    }
+
+    /// Drops version-2 handshakes whose `KemKey` never came. Each holds
+    /// handshake secrets and up to a kilobyte of 0-RTT data, so this runs on
+    /// the timer as well as when a new one is filed.
+    fn expire_pending_kem(&mut self, now: Instant) {
+        if !self.pending_kem.is_empty() {
+            self.pending_kem
+                .retain(|_, p| now.saturating_duration_since(p.since) < KEM_KEY_TIMEOUT);
+        }
+    }
+
+    /// Finishes a version-2 handshake with the `KemKey` it was waiting for.
+    ///
+    /// A frame that is not that key — another handshake's, altered, a stray
+    /// copy — changes nothing, and the real one may still arrive.
+    fn accept_kem_key(
+        &mut self,
+        n: usize,
+        from: SocketAddr,
+        session_id: u32,
+    ) -> Result<Option<Event>> {
+        let key = (from, session_id);
+        let Some(pending) = self.pending_kem.get(&key) else {
+            return Ok(None);
+        };
+        if pending.since.elapsed() >= KEM_KEY_TIMEOUT {
+            self.pending_kem.remove(&key);
+            return Ok(None);
+        }
+        if !pending.responder.accepts_kem_key(&self.rx[..n]) {
+            return Ok(None);
+        }
+        let Some(pending) = self.pending_kem.remove(&key) else {
+            return Ok(None);
+        };
+
+        let reply = core::mem::take(&mut self.handshake_reply);
+        let written = pending.responder.write_response_with_kem_key(
+            &mut OsRng,
+            &self.rx[..n],
+            &reply,
+            &mut self.tx,
+        );
+        self.handshake_reply = reply;
+        let (session, sent) = written?;
+        send_datagram(&*self.socket, &self.tx[..sent], from)?;
+        let reply = self.tx[..sent].to_vec();
+        let event = self.register(session, from, pending.zero_rtt, false);
+        self.remember_reply(&event, reply);
+        Ok(Some(event))
     }
 
     fn accept_resumed(&mut self, n: usize, from: SocketAddr) -> Result<Event> {
@@ -2289,8 +2530,14 @@ impl Endpoint {
     /// response is still held it goes out again — the same bytes an attacker
     /// already has, so nothing is given away. If it is not, the peer has
     /// already spoken and therefore already has it, and the frame is ignored.
-    fn repeat_handshake(&mut self, from: SocketAddr, session_id: u32) -> Result<bool> {
-        let Some(&peer_id) = self.routes.get(&(from, session_id)) else {
+    ///
+    /// A version-2 reply is 1,158 bytes or more, so for one only a full-length
+    /// `KemKey` brings it back: a retransmitting initiator sends one with every
+    /// `HandshakeInit`, and nothing shorter may buy a datagram that size for an
+    /// address its sender does not control. That also answers each
+    /// retransmitted pair once rather than twice.
+    fn repeat_handshake(&mut self, from: SocketAddr, header: &Header, len: usize) -> Result<bool> {
+        let Some(&peer_id) = self.routes.get(&(from, header.session_id)) else {
             return Ok(false);
         };
         let Some(entry) = self.peers.get(&peer_id) else {
@@ -2301,9 +2548,20 @@ impl Endpoint {
             // need. Either way this is not a handshake to answer.
             return Ok(true);
         };
+        if entry.peer.session.version() != VERSION
+            && (header.frame_type != FrameType::KemKey || len != KEM_KEY_FRAME_LEN)
+        {
+            return Ok(true);
+        }
+        let Some(left) = left.checked_sub(1) else {
+            if let Some(entry) = self.peers.get_mut(&peer_id) {
+                entry.handshake_reply = None;
+            }
+            return Ok(true);
+        };
         send_datagram(&*self.socket, &reply, from)?;
         if let Some(entry) = self.peers.get_mut(&peer_id) {
-            entry.handshake_reply = left.checked_sub(1).map(|left| (reply, left));
+            entry.handshake_reply = Some((reply, left));
         }
         Ok(true)
     }
@@ -2332,13 +2590,62 @@ impl Endpoint {
     /// if it would not fit a handshake frame, which is sized for a path nothing
     /// is known about yet: at most 1200 bytes, even when
     /// [`set_max_datagram`](crate::set_max_datagram) has raised the ceiling.
+    ///
+    /// **An endpoint that answers version 2 has 42 bytes**, because the
+    /// ML-KEM ciphertext takes the rest of that frame. That is every setting
+    /// of [`PostQuantum`] but [`Off`](PostQuantum::Off), the default
+    /// included; set `Off` first to answer with up to 1,130.
     pub fn set_handshake_reply(&mut self, payload: &[u8]) -> Result<()> {
-        let overhead = RESPONDER_OVERHEAD.max(ResumeResponder::OVERHEAD);
-        if payload.len() + overhead > crate::udp::handshake_datagram() {
+        if payload.len() > self.handshake_reply_limit(self.post_quantum) {
             return Err(Error::Protocol(fectp_core::Error::PayloadTooLarge));
         }
         self.handshake_reply = payload.to_vec();
         Ok(())
+    }
+
+    /// The longest handshake reply an endpoint answering as `post_quantum`
+    /// can carry in every handshake it answers.
+    fn handshake_reply_limit(&self, post_quantum: PostQuantum) -> usize {
+        let overhead = if post_quantum.answers(fectp_core::frame::VERSION_2) {
+            RESPONDER_PQ_OVERHEAD
+        } else {
+            RESPONDER_OVERHEAD.max(ResumeResponder::OVERHEAD)
+        };
+        crate::udp::handshake_datagram().saturating_sub(overhead)
+    }
+
+    /// Sets which protocol versions this endpoint connects in and answers;
+    /// see [`PostQuantum`]. The default is [`PostQuantum::Accept`].
+    ///
+    /// Applies to connections started and handshakes answered from now on.
+    /// Fails with [`Error::PayloadTooLarge`](fectp_core::Error::PayloadTooLarge),
+    /// changing nothing, if the [handshake reply](Self::set_handshake_reply)
+    /// already set would not fit a version-2 response.
+    pub fn set_post_quantum(&mut self, post_quantum: PostQuantum) -> Result<()> {
+        if self.handshake_reply.len() > self.handshake_reply_limit(post_quantum) {
+            return Err(Error::Protocol(fectp_core::Error::PayloadTooLarge));
+        }
+        self.post_quantum = post_quantum;
+        if !post_quantum.answers(fectp_core::frame::VERSION_2) {
+            self.pending_kem.clear();
+        }
+        Ok(())
+    }
+
+    /// Which protocol versions this endpoint connects in and answers.
+    pub fn post_quantum(&self) -> PostQuantum {
+        self.post_quantum
+    }
+
+    /// Whether this peer's session keys depend on ML-KEM-768 as well as
+    /// X25519: a version-2 session, or one resumed from a version-2 ticket.
+    ///
+    /// `false` for a handle that names no session — one still connecting, or
+    /// gone.
+    pub fn is_post_quantum(&self, peer: PeerId) -> bool {
+        self.peers
+            .get(&peer)
+            .is_some_and(|e| e.peer.session.version() == fectp_core::frame::VERSION_2)
     }
 
     /// Sets how long a resumption ticket this endpoint issued stays redeemable,
@@ -2530,6 +2837,7 @@ impl Endpoint {
     /// Resends unanswered opening frames, and abandons the hopeless ones.
     fn drive_handshakes(&mut self) -> Result<Option<Event>> {
         let now = Instant::now();
+        self.expire_pending_kem(now);
         let due: Vec<PeerId> = self
             .outbound
             .iter()
@@ -2557,6 +2865,7 @@ impl Endpoint {
             let attempts = outbound.attempts.saturating_add(1);
             let addr = outbound.addr;
             let frame = outbound.frame.clone();
+            let kem_key = outbound.kem_key.clone();
             // Back off, so an unreachable peer is not hammered.
             let next = now + self.handshake_delay(addr, attempts);
             if let Some(outbound) = self.outbound.get_mut(&id) {
@@ -2565,6 +2874,9 @@ impl Endpoint {
                 outbound.last_sent = now;
             }
             send_datagram(&*self.socket, &frame, addr)?;
+            if let Some(kem_key) = &kem_key {
+                send_datagram(&*self.socket, kem_key, addr)?;
+            }
         }
         Ok(None)
     }

@@ -93,7 +93,18 @@ for, and something else has to provide them if they are needed.
   either peer, everything above is void.
 - **Key distribution.** How an initiator learns the responder's public key is
   out of scope (SPEC §10), and so is distributing the first ticket.
-- **Post-quantum security.** X25519 is not.
+- **Post-quantum authentication.** Version 2 ([SPEC-v2.md](SPEC-v2.md))
+  mixes ML-KEM-768 into the full handshake, so a session recorded today stays
+  closed to a future quantum computer unless ML-KEM is broken too. It does
+  not change identities, which are X25519: an adversary with a quantum
+  computer *at handshake time* can impersonate a peer whose static key it has
+  solved. Version 1 sessions have no such protection, and neither does 0-RTT
+  data in a version-2 full handshake, which is sealed before ML-KEM has run.
+  Pre-shared-key mode is protected against a recording in either version,
+  provided the secret has real entropy (32 random bytes or more): `NNpsk0`
+  mixes it into every session key, and solving X25519 alone does not recover
+  it. Version 2 is opt-in on the connecting side in 0.4
+  (`Connection::connect_post_quantum`, `PostQuantum::Connect`).
 - **Denial of service by volume.** Nothing here stops a flood large enough to
   fill the link. The bounds above stop a *cheap* attacker from costing the
   responder more than it costs them; they do not stop a large one.

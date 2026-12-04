@@ -585,7 +585,7 @@ These are unimplemented, not overlooked.
 | **Bit-packed deltas** | Delta coding only pays when deltas fit in 7 bits (see D11). | Measured, and it is not the improvement it looks like: with Zstandard it makes two of three datasets *larger* on the wire ([D45](#d45--bit-packed-deltas-were-measured-and-not-built)). Without Zstandard it is worth a third, which is the case left open. |
 | **Cross-message prediction** | No temporal/residual codec. | Needs the reliability layer plus keyframes first; see D11. |
 | **A stranger's handshake from a new address** | A replayed opening frame from a different source address is a different pair, so it is a new handshake and costs four X25519 operations ([D33](#d33--a-repeated-opening-frame-is-answered-from-what-was-kept)). | Bounded only by the rate limit of [D32](#d32--a-strangers-handshake-is-bounded-in-memory-and-in-work). Telling it apart needs a cookie exchange, which costs the round trip that carrying data in the first packet exists to save. |
-| **Post-quantum** | X25519 only. | The original document's versioning plan still holds: the suite name is fixed per version, so a PQC suite becomes a new version rather than a negotiation. |
+| **Post-quantum authentication** | Version 2 keeps a recorded session closed to a quantum computer ([D90](#d90--version-2-mixes-ml-kem-768-into-the-handshake)), but identities are still X25519: an adversary with one *at handshake time* can impersonate a peer whose static key it has solved, and 0-RTT data in a full handshake has no ML-KEM protection. | Post-quantum identities mean 1,184-byte static keys and a different key-distribution story, as they would for TLS, SSH and Signal, which have not done it either. And version 2 does not fit the 32 KiB-RAM microcontroller: ML-KEM needs 32–63 KB of stack. |
 
 ## D17 — The compression level was raised after measuring it
 
@@ -4798,3 +4798,86 @@ there. The test reads the option back from the system instead — on an
 endpoint's socket and a connection's, with discovery on and off — on Linux
 and macOS in CI, and checks Windows reports nothing set.
 
+
+## D90 — Version 2 mixes ML-KEM-768 into the handshake
+
+**Problem**: a version-1 public-key session's keys come from X25519 alone. A
+recording kept until a quantum computer can solve X25519 opens, and the
+adversary who makes it needs nothing from either endpoint today. TLS, SSH and
+Signal have moved to hybrid key exchange for exactly this reason. The gaps
+table carried "Post-quantum: X25519 only".
+
+**Decision**: protocol version 2, specified in
+[SPEC-v2.md](SPEC-v2.md) as the changes it makes to version 1:
+
+- **`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`**, WireGuard's pattern, with the
+  ML-KEM-768 shared secret in the `psk` slot at the end of message 2. The
+  session keys are secret if either X25519 or ML-KEM holds. It is a standard
+  Noise pattern, so `tests/interop.rs` checks it against `snow` in both
+  roles, feeding both the same key.
+- **The encapsulation key travels in a frame of its own.** At 1,184 bytes it
+  fits no authenticated frame under 1,200, so message 1 commits to its hash
+  and a second, untagged `KemKey` frame (type 14) carries it. The responder
+  authenticates message 1 exactly as in version 1 before holding anything,
+  and accepts a `KemKey` only when it matches that commitment, so a stranger
+  can neither make it buffer bytes nor make it run ML-KEM.
+- **No negotiation and no fallback.** A version-2 initiator never retries in
+  version 1, because a fallback an attacker can trigger by dropping frames is
+  a downgrade. A responder may answer both. Tickets carry the version of the
+  session that issued them and resume only in it.
+- **Pre-shared-key mode has no version 2.** `NNpsk0` already mixes the secret
+  into every key, so a recording does not open by solving X25519 alone.
+- **`ml-kem` 0.3.4 (RustCrypto)** over `libcrux-ml-kem`: a third of the flash,
+  no `unsafe` of its own, and the family the ChaCha20-Poly1305 and BLAKE2s here
+  already come from. SPEC-v2 §5 has the measurements.
+- **Behind a feature.** ML-KEM needs 32–63 KB of stack for one operation, and
+  the microcontroller this protocol targets has 32 KiB of RAM. So
+  `fectp-core/post-quantum` is off by default; `fectp` and the C ABI turn it
+  on. The `IKpsk2` processing is behind it too: compiled in and switched off
+  at run time, it cost a version-1 image 1,122 bytes; folded away, the cost
+  is the 460 bytes the version byte takes to carry and check.
+- **Opt-in for the initiator in 0.4.** `PostQuantum::Accept` is the default:
+  connect in version 1, answer both. Making version 2 the initiator's default
+  would break every 0.3 responder an upgraded client talks to. A later release
+  can change it once deployed peers understand version 2.
+
+**What review changed.** A `protocol-adversary` pass over the responder found
+no downgrade, no panic reachable from input, and no way past the handshake
+rate limit to ML-KEM work. It found four things, each fixed and each with a
+test shown to fail without its fix:
+
+- **A 14-byte frame bought a 1,158-byte reply.** Repeated opening frames
+  resend the reply rather than handshaking again (D33), and any opening
+  header naming the session did. With version 2's reply that made a reflector
+  with an 83:1 ratio for anyone who could forge a victim's address. For a
+  version-2 session only a full-length `KemKey` brings the reply back now, so
+  the ratio is below 1. That also answers an honest retransmission once, not
+  twice.
+- **The resend allowance was nine, not eight.** `HANDSHAKE_REPLIES` said
+  eight; the countdown sent once more at zero. Older than version 2.
+- **One address could push others out of the waiting table** by sending one
+  opening frame from 64 ports. One IP address now holds at most eight places
+  (`MAX_PENDING_KEM_KEYS_PER_IP`) and makes room among its own. Many
+  addresses still can, but only at the handshake rate limit, about a tenth of
+  a second for the whole table against the millisecond an honest `KemKey`
+  trails by, and the initiator's next resend lets the handshake back in.
+- **Expired entries stayed until the next version-2 handshake.** Each holds
+  handshake secrets and up to a kilobyte of 0-RTT data; they are swept on the
+  timer now.
+
+A version-2 handshake costs the responder about a third more than a version-1
+one (210 µs against 159 in release) and is charged the same against
+`MAX_HANDSHAKES_PER_SECOND`, which comes to about 11% of a core at the default
+rather than 8%.
+
+**What it costs a caller.** MSRV 1.87, which `ml-kem` sets. A handshake reply
+of at most 42 bytes while version 2 is answered — the ciphertext takes the
+rest of the datagram — so `set_handshake_reply` refuses more, which is the
+default from 0.4. 0-RTT data of at most 1,050 bytes in a version-2 handshake,
+protected by X25519 alone because it is sealed before ML-KEM runs. A stored
+ticket has to keep its version.
+
+**What it does not do.** Identities stay X25519, so an adversary with a quantum
+computer *at handshake time* can impersonate a peer whose static key it has
+solved. Post-quantum identities would mean 1,184-byte static keys and a
+different key-distribution story; the gaps table keeps that row.

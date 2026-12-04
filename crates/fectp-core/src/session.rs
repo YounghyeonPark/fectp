@@ -6,7 +6,14 @@ use zeroize::Zeroize;
 
 use crate::error::{Error, Result};
 use crate::fragment::{Fragment, FRAGMENT_LEN};
-use crate::frame::{FrameType, Header, FLAG_FRAGMENT, FLAG_PADDED, FLAG_RELIABLE, HEADER_LEN};
+#[cfg(feature = "post-quantum")]
+use crate::frame::VERSION_2;
+use crate::frame::{
+    is_supported_version, FrameType, Header, FLAG_FRAGMENT, FLAG_PADDED, FLAG_RELIABLE, HEADER_LEN,
+    VERSION,
+};
+#[cfg(feature = "post-quantum")]
+use crate::kem::{self, KemSeed};
 use crate::keys::{Keypair, PublicKey, StaticKey};
 use crate::noise::{
     hash, CipherState, HandshakeState, ResumeHandshake, MSG1_OVERHEAD, MSG1_PAYLOAD_OFFSET,
@@ -325,6 +332,8 @@ pub struct Session {
     remote_static: PublicKey,
     padding: bool,
     resumption_key: [u8; PSK_LEN],
+    /// The protocol version the handshake ran, which every frame carries.
+    version: u8,
 }
 
 impl Drop for Session {
@@ -344,8 +353,10 @@ impl Session {
         peer_caps: Capabilities,
         remote_static: PublicKey,
         resumption_key: [u8; PSK_LEN],
+        version: u8,
     ) -> Self {
         Self {
+            version,
             send,
             recv,
             session_id,
@@ -367,7 +378,19 @@ impl Session {
     /// constrained device — is what turns a four-Diffie-Hellman reconnect into
     /// a one-Diffie-Hellman one.
     pub fn resumption_ticket(&self) -> ResumptionTicket {
-        ResumptionTicket::from_key(self.resumption_key)
+        ResumptionTicket {
+            version: self.version,
+            ..ResumptionTicket::from_key(self.resumption_key)
+        }
+    }
+
+    /// The protocol version this session's handshake ran.
+    ///
+    /// [`VERSION_2`](crate::frame::VERSION_2) means its keys depend on
+    /// ML-KEM-768 as well as X25519 — directly, or through the ticket of a
+    /// session that did.
+    pub fn version(&self) -> u8 {
+        self.version
     }
 
     /// Enables or disables length-masking padding on outgoing frames.
@@ -656,7 +679,7 @@ impl Session {
             return Err(Error::BufferTooSmall);
         }
 
-        let mut header = Header::new(frame_type, self.session_id);
+        let mut header = Header::versioned(frame_type, self.session_id, self.version);
         header.flags = flags;
         header.sequence = self.send_seq;
         header.encode(out)?;
@@ -700,7 +723,7 @@ impl Session {
         ) {
             return Err(Error::BadHeader);
         }
-        if header.session_id != self.session_id {
+        if header.session_id != self.session_id || header.version != self.version {
             return Err(Error::BadHeader);
         }
         if frame.len() < HEADER_LEN + TAGLEN {
@@ -857,6 +880,27 @@ pub const INITIATOR_OVERHEAD: usize = HEADER_LEN + MSG1_OVERHEAD + CAPS_LEN;
 /// Free for the same reason as [`INITIATOR_OVERHEAD`].
 pub const RESPONDER_OVERHEAD: usize = HEADER_LEN + MSG2_OVERHEAD + CAPS_LEN;
 
+/// Length of the commitment a version-2 `HandshakeInit` makes to its
+/// `KemKey`.
+pub const KEM_COMMIT_LEN: usize = 32;
+
+/// Length of an ML-KEM-768 encapsulation key.
+pub const KEM_EK_LEN: usize = 1184;
+
+/// Length of an ML-KEM-768 ciphertext.
+pub const KEM_CT_LEN: usize = 1088;
+
+/// Bytes a version-2 message-1 frame adds on top of its application payload:
+/// version 1's, plus the commitment to the `KemKey`.
+pub const INITIATOR_PQ_OVERHEAD: usize = INITIATOR_OVERHEAD + KEM_COMMIT_LEN;
+
+/// Bytes a version-2 message-2 frame adds on top of its application payload:
+/// version 1's, plus the ML-KEM ciphertext.
+pub const RESPONDER_PQ_OVERHEAD: usize = RESPONDER_OVERHEAD + KEM_CT_LEN;
+
+/// Length of a `KemKey` frame, which is always exactly this.
+pub const KEM_KEY_FRAME_LEN: usize = HEADER_LEN + KEM_EK_LEN;
+
 /// The initiator half of the framed handshake.
 ///
 /// Generic over the long-term key, defaulting to an in-memory
@@ -867,6 +911,10 @@ pub struct Initiator<S: StaticKey = Keypair> {
     hs: HandshakeState<S>,
     session_id: u32,
     caps: Capabilities,
+    version: u8,
+    /// The ephemeral ML-KEM key pair, from `write_init` on, in version 2.
+    #[cfg(feature = "post-quantum")]
+    kem: Option<KemSeed>,
 }
 
 impl<S: StaticKey> Initiator<S> {
@@ -889,7 +937,51 @@ impl<S: StaticKey> Initiator<S> {
             hs: HandshakeState::initiator(static_key, remote_static, &prologue),
             session_id,
             caps,
+            version: VERSION,
+            #[cfg(feature = "post-quantum")]
+            kem: None,
         })
+    }
+
+    /// Prepares a version-2 initiator: the handshake also runs ML-KEM-768, so
+    /// a recording of the session cannot be opened by solving X25519 alone.
+    ///
+    /// The first flight is two frames — [`write_init`](Self::write_init) and
+    /// then [`write_kem_key`](Self::write_kem_key) — and both are sent, and
+    /// resent, together. A version-1 responder ignores them; there is no
+    /// fallback, because one an attacker could trigger by dropping frames
+    /// would be a downgrade.
+    #[cfg(feature = "post-quantum")]
+    pub fn post_quantum(
+        static_key: S,
+        remote_static: PublicKey,
+        session_id: u32,
+        caps: Capabilities,
+    ) -> Result<Self> {
+        let mut prologue = [0u8; HEADER_LEN];
+        Header::versioned(FrameType::HandshakeInit, session_id, VERSION_2).encode(&mut prologue)?;
+        Ok(Self {
+            hs: HandshakeState::initiator_psk2(static_key, remote_static, &prologue),
+            session_id,
+            caps,
+            version: VERSION_2,
+            kem: None,
+        })
+    }
+
+    /// The protocol version this initiator speaks.
+    pub fn version(&self) -> u8 {
+        self.version
+    }
+
+    /// Bytes this initiator's message-1 frame adds on top of its application
+    /// payload: [`INITIATOR_OVERHEAD`] or [`INITIATOR_PQ_OVERHEAD`].
+    pub fn overhead(&self) -> usize {
+        if !cfg!(feature = "post-quantum") || self.version == VERSION {
+            INITIATOR_OVERHEAD
+        } else {
+            INITIATOR_PQ_OVERHEAD
+        }
     }
 
     /// The long-term key this initiator was built with.
@@ -916,33 +1008,69 @@ impl<S: StaticKey> Initiator<S> {
     /// responder's static key: it lacks forward secrecy and can be replayed by
     /// an attacker who captures the frame. Send only data that is safe to
     /// replay, or nothing at all.
+    ///
+    /// In version 2 that is still true, and one thing more: ML-KEM has not
+    /// run yet when this frame is sealed, so its 0-RTT payload is protected
+    /// by X25519 alone and a recording of it is not safe from a quantum
+    /// computer. Data that must be should wait for the session, or go as
+    /// 0-RTT data in a resumption from a version-2 ticket.
     pub fn write_init<R: RngCore + CryptoRng>(
         &mut self,
         rng: &mut R,
         app_payload: &[u8],
         out: &mut [u8],
     ) -> Result<usize> {
-        let payload_len = CAPS_LEN
+        let extra = self.overhead() - INITIATOR_OVERHEAD;
+        let payload_len = (CAPS_LEN + extra)
             .checked_add(app_payload.len())
             .ok_or(Error::PayloadTooLarge)?;
-        let total = Self::OVERHEAD
+        let total = self
+            .overhead()
             .checked_add(app_payload.len())
             .ok_or(Error::PayloadTooLarge)?;
         if out.len() < total {
             return Err(Error::BufferTooSmall);
         }
 
-        Header::new(FrameType::HandshakeInit, self.session_id).encode(out)?;
+        Header::versioned(FrameType::HandshakeInit, self.session_id, self.version).encode(out)?;
         let noise = &mut out[HEADER_LEN..total];
 
         // Assemble the payload directly where the handshake expects it, so no
         // staging buffer or allocation is needed.
         let payload = &mut noise[MSG1_PAYLOAD_OFFSET..MSG1_PAYLOAD_OFFSET + payload_len];
         self.caps.encode(payload)?;
-        payload[CAPS_LEN..].copy_from_slice(app_payload);
+        #[cfg(feature = "post-quantum")]
+        if self.version == VERSION_2 {
+            // Writing message 1 twice is refused below; refusing it here,
+            // before a key pair is drawn, keeps the one the commitment names.
+            if self.kem.is_some() {
+                return Err(Error::HandshakeState);
+            }
+            let seed = KemSeed::generate(rng);
+            payload[CAPS_LEN..CAPS_LEN + KEM_COMMIT_LEN].copy_from_slice(&seed.commitment());
+            self.kem = Some(seed);
+        }
+        payload[CAPS_LEN + extra..].copy_from_slice(app_payload);
 
         let n = self.hs.write_message_1_in_place(rng, payload_len, noise)?;
         Ok(HEADER_LEN + n)
+    }
+
+    /// Writes the `KemKey` frame that follows a version-2 message 1.
+    ///
+    /// `out` must be at least [`KEM_KEY_FRAME_LEN`] bytes; the frame is always
+    /// exactly that. Call after [`write_init`](Self::write_init), and send the
+    /// two together. The same bytes come out every time, so a retransmission
+    /// may call this again or resend what it got.
+    #[cfg(feature = "post-quantum")]
+    pub fn write_kem_key(&self, out: &mut [u8]) -> Result<usize> {
+        let seed = self.kem.as_ref().ok_or(Error::HandshakeState)?;
+        if out.len() < KEM_KEY_FRAME_LEN {
+            return Err(Error::BufferTooSmall);
+        }
+        Header::versioned(FrameType::KemKey, self.session_id, VERSION_2).encode(out)?;
+        seed.write_encapsulation_key(&mut out[HEADER_LEN..KEM_KEY_FRAME_LEN])?;
+        Ok(KEM_KEY_FRAME_LEN)
     }
 
     /// Consumes the message-2 frame and produces the established session.
@@ -951,13 +1079,32 @@ impl<S: StaticKey> Initiator<S> {
     /// length is returned alongside the session.
     pub fn read_response(mut self, frame: &[u8], out: &mut [u8]) -> Result<(Session, usize)> {
         let header = Header::decode(frame)?;
-        if header.frame_type != FrameType::HandshakeResponse || header.session_id != self.session_id
+        if header.frame_type != FrameType::HandshakeResponse
+            || header.session_id != self.session_id
+            || header.version != self.version
         {
             return Err(Error::BadHeader);
         }
 
+        // In version 2 the ML-KEM ciphertext comes first, in the clear; what
+        // it decapsulates to is the `psk` the Noise message needs.
+        #[allow(unused_mut)]
+        let mut noise_at = HEADER_LEN;
+        #[cfg(feature = "post-quantum")]
+        if self.version == VERSION_2 {
+            if frame.len() < HEADER_LEN + KEM_CT_LEN {
+                return Err(Error::MessageTooShort);
+            }
+            let seed = self.kem.as_ref().ok_or(Error::HandshakeState)?;
+            let psk = zeroize::Zeroizing::new(
+                seed.decapsulate(&frame[HEADER_LEN..HEADER_LEN + KEM_CT_LEN])?,
+            );
+            self.hs.set_psk(&psk)?;
+            noise_at += KEM_CT_LEN;
+        }
+
         // Decrypt into `out`, then split off the capability block.
-        let pt_len = self.hs.read_message_2(&frame[HEADER_LEN..], out)?;
+        let pt_len = self.hs.read_message_2(&frame[noise_at..], out)?;
         if pt_len < CAPS_LEN {
             return Err(Error::MessageTooShort);
         }
@@ -976,6 +1123,7 @@ impl<S: StaticKey> Initiator<S> {
                 peer_caps,
                 remote_static,
                 resumption_key,
+                self.version,
             ),
             app_len,
         ))
@@ -996,6 +1144,11 @@ pub struct Responder<S: StaticKey = Keypair> {
     session_id: u32,
     caps: Capabilities,
     peer_caps: Option<Capabilities>,
+    /// Set by `read_init` from the header it read.
+    version: u8,
+    /// What message 1 committed the `KemKey` to be, in version 2.
+    #[cfg(feature = "post-quantum")]
+    kem_commit: Option<crate::noise::Hash>,
 }
 
 impl<S: StaticKey> Responder<S> {
@@ -1009,6 +1162,29 @@ impl<S: StaticKey> Responder<S> {
             session_id: 0,
             caps,
             peer_caps: None,
+            version: VERSION,
+            #[cfg(feature = "post-quantum")]
+            kem_commit: None,
+        }
+    }
+
+    /// The protocol version of the message 1 this responder read.
+    ///
+    /// [`VERSION`](crate::frame::VERSION) until [`read_init`](Self::read_init)
+    /// has succeeded. A version-2 session is finished by
+    /// `write_response_with_kem_key`, once the `KemKey` frame has arrived,
+    /// and not by [`write_response`](Self::write_response).
+    pub fn version(&self) -> u8 {
+        self.version
+    }
+
+    /// Bytes this responder's message-2 frame adds on top of its application
+    /// payload: [`RESPONDER_OVERHEAD`] or [`RESPONDER_PQ_OVERHEAD`].
+    pub fn overhead(&self) -> usize {
+        if !cfg!(feature = "post-quantum") || self.version == VERSION {
+            RESPONDER_OVERHEAD
+        } else {
+            RESPONDER_PQ_OVERHEAD
         }
     }
 
@@ -1020,6 +1196,10 @@ impl<S: StaticKey> Responder<S> {
     /// Consumes a message-1 frame, writing any 0-RTT payload into `out`.
     ///
     /// Returns the 0-RTT payload length.
+    ///
+    /// Reads either version: the header says which, and the frame decides,
+    /// not this responder. A responder that must refuse version 1 checks
+    /// [`version`](Self::version) afterwards and drops the handshake.
     pub fn read_init(&mut self, frame: &[u8], out: &mut [u8]) -> Result<usize> {
         let header = Header::decode(frame)?;
         if header.frame_type != FrameType::HandshakeInit {
@@ -1029,24 +1209,74 @@ impl<S: StaticKey> Responder<S> {
 
         // The received header is the prologue, binding version, frame type,
         // and session id into the transcript.
+        #[cfg(feature = "post-quantum")]
+        let pq = header.version == VERSION_2;
+        #[cfg(not(feature = "post-quantum"))]
+        let pq = false;
+        #[cfg(feature = "post-quantum")]
+        let mut hs = if pq {
+            HandshakeState::responder_psk2(static_key, &frame[..HEADER_LEN])
+        } else {
+            HandshakeState::responder(static_key, &frame[..HEADER_LEN])
+        };
+        #[cfg(not(feature = "post-quantum"))]
         let mut hs = HandshakeState::responder(static_key, &frame[..HEADER_LEN]);
         let pt_len = hs.read_message_1(&frame[HEADER_LEN..], out)?;
-        if pt_len < CAPS_LEN {
+        let prefix = if pq {
+            CAPS_LEN + KEM_COMMIT_LEN
+        } else {
+            CAPS_LEN
+        };
+        if pt_len < prefix {
             return Err(Error::MessageTooShort);
         }
 
         self.peer_caps = Some(Capabilities::decode(&out[..CAPS_LEN])?);
+        #[cfg(feature = "post-quantum")]
+        if pq {
+            let mut commit = [0u8; KEM_COMMIT_LEN];
+            commit.copy_from_slice(&out[CAPS_LEN..prefix]);
+            self.kem_commit = Some(commit);
+        }
         self.session_id = header.session_id;
+        self.version = header.version;
         self.hs = Some(hs);
 
-        let app_len = pt_len - CAPS_LEN;
-        out.copy_within(CAPS_LEN..pt_len, 0);
+        let app_len = pt_len - prefix;
+        out.copy_within(prefix..pt_len, 0);
         Ok(app_len)
+    }
+
+    /// Whether `frame` is the `KemKey` this version-2 handshake is waiting
+    /// for: the right type, version, session and length, and an encapsulation
+    /// key matching the commitment message 1 made.
+    ///
+    /// Cheap — one hash — and changes nothing, so a responder can ask it of
+    /// every candidate frame and keep waiting on `false`. The real key may
+    /// still be on its way behind a forged or stale one.
+    #[cfg(feature = "post-quantum")]
+    pub fn accepts_kem_key(&self, frame: &[u8]) -> bool {
+        let Some(commit) = self.kem_commit else {
+            return false;
+        };
+        let Ok(header) = Header::decode(frame) else {
+            return false;
+        };
+        header.frame_type == FrameType::KemKey
+            && header.version == VERSION_2
+            && header.session_id == self.session_id
+            && frame.len() == KEM_KEY_FRAME_LEN
+            && kem::commitment(&frame[HEADER_LEN..]) == commit
     }
 
     /// The initiator's authenticated static key, known after `read_init`.
     pub fn remote_static(&self) -> Option<&PublicKey> {
         self.hs.as_ref().and_then(|hs| hs.remote_static())
+    }
+
+    /// The session identifier of the message 1 this responder read.
+    pub fn session_id(&self) -> u32 {
+        self.session_id
     }
 
     /// This responder's own static public key, which initiators must know.
@@ -1055,26 +1285,81 @@ impl<S: StaticKey> Responder<S> {
     }
 
     /// Writes the message-2 frame and produces the established session.
+    ///
+    /// Version 1 only. A version-2 handshake has nothing to answer until its
+    /// `KemKey` arrives, and this refuses it with [`Error::HandshakeState`];
+    /// `write_response_with_kem_key` is the version-2 call.
     pub fn write_response<R: RngCore + CryptoRng>(
         self,
         rng: &mut R,
         app_payload: &[u8],
         out: &mut [u8],
     ) -> Result<(Session, usize)> {
+        if self.version != VERSION {
+            return Err(Error::HandshakeState);
+        }
+        self.finish(rng, app_payload, out, |_, _, _| Ok(()))
+    }
+
+    /// Writes a version-2 message-2 frame, answering `kem_key_frame`, and
+    /// produces the established session.
+    ///
+    /// Check the frame with [`accepts_kem_key`](Self::accepts_kem_key) first:
+    /// this consumes the responder, and a frame it refuses ends the
+    /// handshake. One that passes that check and fails here carried an
+    /// encapsulation key FIPS 203 rejects — [`Error::BadHeader`] — which the
+    /// initiator committed to, so no retransmission would bring a better one.
+    ///
+    /// `out` must be at least [`RESPONDER_PQ_OVERHEAD`] plus the payload; the
+    /// whole frame has to fit in one datagram, which leaves room for about 42
+    /// bytes of application data at the usual 1,200-byte limit.
+    #[cfg(feature = "post-quantum")]
+    pub fn write_response_with_kem_key<R: RngCore + CryptoRng>(
+        self,
+        rng: &mut R,
+        kem_key_frame: &[u8],
+        app_payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<(Session, usize)> {
+        if self.version != VERSION_2 || !self.accepts_kem_key(kem_key_frame) {
+            return Err(Error::HandshakeState);
+        }
+        let ek = &kem_key_frame[HEADER_LEN..];
+        self.finish(rng, app_payload, out, |rng, ct, hs| {
+            let psk = zeroize::Zeroizing::new(kem::encapsulate(rng, ek, ct)?);
+            hs.set_psk(&psk)
+        })
+    }
+
+    /// Writes message 2 in either version. `kem` fills the ciphertext and
+    /// supplies the `psk` in version 2, and is not called in version 1.
+    fn finish<R: RngCore + CryptoRng>(
+        self,
+        rng: &mut R,
+        app_payload: &[u8],
+        out: &mut [u8],
+        kem: impl FnOnce(&mut R, &mut [u8], &mut HandshakeState<S>) -> Result<()>,
+    ) -> Result<(Session, usize)> {
+        let overhead = self.overhead();
         let peer_caps = self.peer_caps.ok_or(Error::HandshakeState)?;
         let mut hs = self.hs.ok_or(Error::HandshakeState)?;
         let payload_len = CAPS_LEN
             .checked_add(app_payload.len())
             .ok_or(Error::PayloadTooLarge)?;
-        let total = Self::OVERHEAD
+        let total = overhead
             .checked_add(app_payload.len())
             .ok_or(Error::PayloadTooLarge)?;
         if out.len() < total {
             return Err(Error::BufferTooSmall);
         }
 
-        Header::new(FrameType::HandshakeResponse, self.session_id).encode(out)?;
-        let noise = &mut out[HEADER_LEN..total];
+        Header::versioned(FrameType::HandshakeResponse, self.session_id, self.version)
+            .encode(out)?;
+        let ct_len = overhead - RESPONDER_OVERHEAD;
+        if ct_len > 0 {
+            kem(rng, &mut out[HEADER_LEN..HEADER_LEN + ct_len], &mut hs)?;
+        }
+        let noise = &mut out[HEADER_LEN + ct_len..total];
 
         let payload = &mut noise[MSG2_PAYLOAD_OFFSET..MSG2_PAYLOAD_OFFSET + payload_len];
         self.caps.encode(payload)?;
@@ -1093,8 +1378,9 @@ impl<S: StaticKey> Responder<S> {
                 peer_caps,
                 remote_static,
                 resumption_key,
+                self.version,
             ),
-            HEADER_LEN + n,
+            HEADER_LEN + ct_len + n,
         ))
     }
 }
@@ -1133,6 +1419,9 @@ const TICKET_ID_LABEL: &[u8] = b"fectp/1 ticket-id";
 pub struct ResumptionTicket {
     id: [u8; TICKET_ID_LEN],
     key: [u8; PSK_LEN],
+    /// The version of the session that issued it, which a resumption with it
+    /// must speak. Not secret, and not part of the key.
+    version: u8,
 }
 
 /// Wipes the key when the ticket goes.
@@ -1150,12 +1439,41 @@ impl Drop for ResumptionTicket {
 }
 
 impl ResumptionTicket {
-    /// Derives a ticket from a resumption key.
+    /// Derives a version-1 ticket from a resumption key.
     pub fn from_key(key: [u8; PSK_LEN]) -> Self {
         let digest = hash(&[TICKET_ID_LABEL, &key]);
         let mut id = [0u8; TICKET_ID_LEN];
         id.copy_from_slice(&digest[..TICKET_ID_LEN]);
-        Self { id, key }
+        Self {
+            id,
+            key,
+            version: VERSION,
+        }
+    }
+
+    /// Rebuilds a ticket that was stored with its version.
+    ///
+    /// A ticket from a version-2 session has to be stored with its
+    /// [`version`](Self::version) as well as its key: rebuilt with
+    /// [`from_key`](Self::from_key) it would ask for a version-1 resumption,
+    /// which the responder holding the version-2 original refuses, and the
+    /// peer would fall back to a full handshake.
+    ///
+    /// Fails with [`Error::UnsupportedVersion`] for a version this build does
+    /// not speak.
+    pub fn from_key_and_version(key: [u8; PSK_LEN], version: u8) -> Result<Self> {
+        if !is_supported_version(version) {
+            return Err(Error::UnsupportedVersion);
+        }
+        Ok(Self {
+            version,
+            ..Self::from_key(key)
+        })
+    }
+
+    /// The protocol version a resumption with this ticket speaks.
+    pub fn version(&self) -> u8 {
+        self.version
     }
 
     /// The public identifier, sent in the clear so the peer can find the key.
@@ -1173,6 +1491,7 @@ impl core::fmt::Debug for ResumptionTicket {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ResumptionTicket")
             .field("id", &self.id)
+            .field("version", &self.version)
             .finish_non_exhaustive()
     }
 }
@@ -1204,7 +1523,8 @@ impl ResumeInitiator {
         // The prologue covers both the header and the cleartext ticket
         // identifier, so tampering with either breaks authentication.
         let mut prologue = [0u8; HEADER_LEN + TICKET_ID_LEN];
-        Header::new(FrameType::ResumeInit, session_id).encode(&mut prologue)?;
+        Header::versioned(FrameType::ResumeInit, session_id, ticket.version())
+            .encode(&mut prologue)?;
         prologue[HEADER_LEN..].copy_from_slice(ticket.id());
         Ok(Self {
             hs: ResumeHandshake::initiator(ticket.key(), &prologue),
@@ -1232,7 +1552,12 @@ impl ResumeInitiator {
             return Err(Error::BufferTooSmall);
         }
 
-        Header::new(FrameType::ResumeInit, self.session_id).encode(out)?;
+        Header::versioned(
+            FrameType::ResumeInit,
+            self.session_id,
+            self.ticket.version(),
+        )
+        .encode(out)?;
         out[HEADER_LEN..HEADER_LEN + TICKET_ID_LEN].copy_from_slice(self.ticket.id());
 
         let noise = &mut out[HEADER_LEN + TICKET_ID_LEN..total];
@@ -1247,7 +1572,10 @@ impl ResumeInitiator {
     /// Consumes the response and produces the resumed session.
     pub fn read_response(mut self, frame: &[u8], out: &mut [u8]) -> Result<(Session, usize)> {
         let header = Header::decode(frame)?;
-        if header.frame_type != FrameType::ResumeResponse || header.session_id != self.session_id {
+        if header.frame_type != FrameType::ResumeResponse
+            || header.session_id != self.session_id
+            || header.version != self.ticket.version()
+        {
             return Err(Error::BadHeader);
         }
 
@@ -1262,6 +1590,7 @@ impl ResumeInitiator {
         // A fresh key for next time. Tickets are single use, so reusing this
         // one would fail; the session must carry its replacement.
         let next_key = self.hs.next_resumption_key();
+        let version = self.ticket.version();
         let (send, recv) = self.hs.split()?;
         Ok((
             Session::new(
@@ -1271,6 +1600,7 @@ impl ResumeInitiator {
                 peer_caps,
                 self.remote_static,
                 next_key,
+                version,
             ),
             app_len,
         ))
@@ -1284,6 +1614,7 @@ pub struct ResumeResponder {
     caps: Capabilities,
     peer_caps: Option<Capabilities>,
     remote_static: PublicKey,
+    version: u8,
 }
 
 impl ResumeResponder {
@@ -1315,6 +1646,7 @@ impl ResumeResponder {
             caps,
             peer_caps: None,
             remote_static,
+            version: VERSION,
         }
     }
 
@@ -1330,7 +1662,10 @@ impl ResumeResponder {
         out: &mut [u8],
     ) -> Result<usize> {
         let header = Header::decode(frame)?;
-        if header.frame_type != FrameType::ResumeInit {
+        // A ticket is redeemed only in the version of the session that issued
+        // it. A version-1 ticket redeemed in version 2 would make a session
+        // that says it is post-quantum and is not.
+        if header.frame_type != FrameType::ResumeInit || header.version != ticket.version() {
             return Err(Error::BadHeader);
         }
         if frame.len() < HEADER_LEN + TICKET_ID_LEN {
@@ -1346,6 +1681,7 @@ impl ResumeResponder {
 
         self.peer_caps = Some(Capabilities::decode(&out[..CAPS_LEN])?);
         self.session_id = header.session_id;
+        self.version = header.version;
         self.hs = Some(hs);
 
         let app_len = pt_len - CAPS_LEN;
@@ -1372,7 +1708,7 @@ impl ResumeResponder {
             return Err(Error::BufferTooSmall);
         }
 
-        Header::new(FrameType::ResumeResponse, self.session_id).encode(out)?;
+        Header::versioned(FrameType::ResumeResponse, self.session_id, self.version).encode(out)?;
         let noise = &mut out[HEADER_LEN..total];
         let payload = &mut noise[RESUME_PAYLOAD_OFFSET..RESUME_PAYLOAD_OFFSET + payload_len];
         self.caps.encode(payload)?;
@@ -1389,6 +1725,7 @@ impl ResumeResponder {
                 peer_caps,
                 self.remote_static,
                 next_key,
+                self.version,
             ),
             HEADER_LEN + n,
         ))

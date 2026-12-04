@@ -328,7 +328,7 @@ records what each one would cost to change.
 | **A pre-shared key is symmetric** | Every holder can impersonate every other. One administrative domain only. |
 | **A resumption ticket is key material** | Store it as carefully as an identity secret. It expires after an hour and there are 256 per responder, evicted oldest-first — but within that window it is enough on its own to impersonate you. |
 | **A stranger can still cost you a handshake** | Anyone holding the public key can complete one — four X25519 operations. The peer table and the rate of new handshakes are both bounded, so a flood degrades connection setup rather than the process, but the work is not free. A replay from a new source address is a new handshake; only a cookie exchange would tell them apart, and that costs the round trip 0-RTT exists to save. |
-| **No post-quantum option** | X25519 only. A PQC suite would be a new protocol version, not a negotiation. |
+| **Post-quantum key agreement is opt-in, and identities are not post-quantum** | Version 2 mixes ML-KEM-768 into the handshake so a recording stays closed to a quantum computer ([SPEC-v2.md](docs/SPEC-v2.md)). A 0.4 responder accepts it by default, but an initiator has to ask (`Connection::connect_post_quantum`, `PostQuantum::Connect`), because a 0.3 peer never answers it and nothing falls back. Static keys stay X25519, so this protects what was recorded, not who you are talking to; 0-RTT data in it is X25519-only; and the handshake reply has 42 bytes rather than 1,130. It does not fit a 32 KiB-RAM microcontroller. |
 | **Public keys are your problem** | The protocol authenticates a key you already trust. Getting it to you is out of scope. |
 | **Ephemeral keys are in process memory** | The long-term key need not be: a secure element or HSM implements `StaticKey` and `Endpoint::bind_with_key` and `Connection::connect_with_key` take one, so the key performs its Diffie-Hellman without ever being read (D76, D78). Ephemerals are in memory either way, deliberately — each lasts one handshake. From C, Python and TypeScript the key is a function the host supplies (D82). |
 
@@ -386,9 +386,9 @@ sits: in the crate description crates.io shows in search results, and as a
 warning block at the top of docs.rs. [THREAT-MODEL.md](docs/THREAT-MODEL.md) is
 the long form of what is and is not claimed.
 
-`cargo test --workspace` runs 429 of them and they pass. Linked for
+`cargo test --workspace` runs 467 of them and they pass. Linked for
 `thumbv7em-none-eabihf`, the whole protocol costs
-**23.4 KiB of flash** and needs 358 bytes of session state — 1,414 with reliable
+**23.8 KiB of flash** and needs 358 bytes of session state — 1,414 with reliable
 delivery — plus the caller's buffers.
 
 ---

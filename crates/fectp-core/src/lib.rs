@@ -36,6 +36,8 @@ pub mod codec;
 pub mod error;
 pub mod fragment;
 pub mod frame;
+#[cfg(feature = "post-quantum")]
+pub mod kem;
 pub mod keys;
 pub mod noise;
 pub mod reliability;

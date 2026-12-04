@@ -34,8 +34,22 @@ use crate::error::{Error, Result};
 /// Length of the fixed frame header, in bytes.
 pub const HEADER_LEN: usize = 14;
 
-/// The protocol version this implementation speaks.
+/// Protocol version 1: X25519 key agreement only.
+///
+/// What [`Header::new`] writes, and what every peer speaks.
 pub const VERSION: u8 = 1;
+
+/// Protocol version 2: the full handshake also runs ML-KEM-768.
+///
+/// Recognised only with the `post-quantum` feature. Without it a version-2
+/// frame is refused as an unknown version, which is what a version-1 peer
+/// does too.
+pub const VERSION_2: u8 = 2;
+
+/// Whether this build speaks `version`.
+pub const fn is_supported_version(version: u8) -> bool {
+    version == VERSION || (version == VERSION_2 && cfg!(feature = "post-quantum"))
+}
 
 /// Frame flag: the payload is Zstandard-compressed.
 pub const FLAG_COMPRESSED: u8 = 0b0000_0001;
@@ -80,6 +94,11 @@ pub enum FrameType {
     PathChallenge,
     /// Echoes a [`FrameType::PathChallenge`] token back.
     PathResponse,
+    /// The initiator's ML-KEM-768 encapsulation key, following a version-2
+    /// [`FrameType::HandshakeInit`] that committed to it.
+    ///
+    /// Version 2 only: the same type number in a version-1 header is refused.
+    KemKey,
 }
 
 impl FrameType {
@@ -94,6 +113,7 @@ impl FrameType {
             FrameType::ResumeResponse => 7,
             FrameType::PathChallenge => 8,
             FrameType::PathResponse => 9,
+            FrameType::KemKey => 14,
         }
     }
 
@@ -108,6 +128,7 @@ impl FrameType {
             7 => Ok(FrameType::ResumeResponse),
             8 => Ok(FrameType::PathChallenge),
             9 => Ok(FrameType::PathResponse),
+            14 => Ok(FrameType::KemKey),
             _ => Err(Error::BadHeader),
         }
     }
@@ -116,6 +137,10 @@ impl FrameType {
 /// A parsed frame header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
+    /// Protocol version: [`VERSION`] or [`VERSION_2`].
+    ///
+    /// Every frame of a session carries the version its handshake used.
+    pub version: u8,
     /// Frame kind.
     pub frame_type: FrameType,
     /// Frame flags; see [`FLAG_COMPRESSED`] and [`FLAG_RELIABLE`].
@@ -127,9 +152,18 @@ pub struct Header {
 }
 
 impl Header {
-    /// Builds a header for the given frame type.
+    /// Builds a version-1 header for the given frame type.
     pub fn new(frame_type: FrameType, session_id: u32) -> Self {
+        Self::versioned(frame_type, session_id, VERSION)
+    }
+
+    /// Builds a header for the given frame type in `version`.
+    ///
+    /// Not checked here; [`encode`](Self::encode) refuses a version this build
+    /// does not speak.
+    pub fn versioned(frame_type: FrameType, session_id: u32, version: u8) -> Self {
         Self {
+            version,
             frame_type,
             flags: 0,
             session_id,
@@ -147,7 +181,13 @@ impl Header {
         if out.len() < HEADER_LEN {
             return Err(Error::BufferTooSmall);
         }
-        out[0] = (VERSION << 4) | self.frame_type.to_bits();
+        if !is_supported_version(self.version) {
+            return Err(Error::UnsupportedVersion);
+        }
+        if self.frame_type == FrameType::KemKey && self.version != VERSION_2 {
+            return Err(Error::BadHeader);
+        }
+        out[0] = (self.version << 4) | self.frame_type.to_bits();
         out[1] = self.flags;
         out[2..6].copy_from_slice(&self.session_id.to_le_bytes());
         out[6..14].copy_from_slice(&self.sequence.to_le_bytes());
@@ -164,10 +204,15 @@ impl Header {
             return Err(Error::MessageTooShort);
         }
         let version = input[0] >> 4;
-        if version != VERSION {
+        if !is_supported_version(version) {
             return Err(Error::UnsupportedVersion);
         }
         let frame_type = FrameType::from_bits(input[0] & 0x0f)?;
+        // Type 14 means nothing in version 1, which refuses it like any other
+        // unassigned number.
+        if frame_type == FrameType::KemKey && version != VERSION_2 {
+            return Err(Error::BadHeader);
+        }
         let flags = input[1];
         if flags & !KNOWN_FLAGS != 0 {
             return Err(Error::BadHeader);
@@ -177,6 +222,7 @@ impl Header {
         let mut seq = [0u8; 8];
         seq.copy_from_slice(&input[6..14]);
         Ok(Self {
+            version,
             frame_type,
             flags,
             session_id: u32::from_le_bytes(id),

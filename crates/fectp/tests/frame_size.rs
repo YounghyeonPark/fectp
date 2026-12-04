@@ -180,6 +180,11 @@ fn a_raised_ceiling_does_not_raise_a_handshake() {
     let small = vec![0x5a; 900];
 
     let mut server = fectp::Endpoint::bind("127.0.0.1:0", Identity::generate()).expect("bind");
+    // Answering version 2 holds the reply to 42 bytes whatever the ceiling;
+    // this is the version-1 bound, which is the one the ceiling could move.
+    server
+        .set_post_quantum(fectp::PostQuantum::Off)
+        .expect("off");
     let reply_refused = server.set_handshake_reply(&large).is_err();
     let reply_accepted = server.set_handshake_reply(&small).is_ok();
 

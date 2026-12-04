@@ -2,7 +2,7 @@
 
 `fectp` and `fectp-core` carry the same version and move together. What a
 version number promises — and the difference between the crate version and the
-wire version, which is 1 and has not moved — is in
+wire version, which is 1, and 2 since 0.4.0 — is in
 [RELEASING.md](docs/RELEASING.md).
 
 The reasoning behind anything here is in [DECISIONS.md](docs/DECISIONS.md),
@@ -11,6 +11,56 @@ which is the long form: this file says what changed, that one says why.
 ## Unreleased
 
 Nothing yet.
+
+## 0.4.0 — 2026-12-04
+
+**A minor release**: the MSRV rises, and two things that used to be accepted
+are refused at the default settings (RELEASING.md). Wire versions 1 and 2;
+version 1 is as it was, frame for frame. The C ABI gains functions, so the
+Python and npm packages are republished.
+
+**Protocol version 2: post-quantum key agreement.** The full handshake becomes
+`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` with an ML-KEM-768 shared secret as
+the `psk`, so a session recorded today stays closed to a future quantum
+computer unless ML-KEM falls too. Identities are still X25519. The opening
+flight is two datagrams. Specified in [SPEC-v2.md](docs/SPEC-v2.md), with
+byte-for-byte vectors in [test-vectors-v2.txt](docs/test-vectors-v2.txt). D90.
+
+- `Connection::connect_post_quantum` and `Connection::is_post_quantum`.
+- `Endpoint::set_post_quantum(PostQuantum)`: `Off`, `Accept` (the default:
+  connect in version 1, answer both), `Connect`, `Require`. Also
+  `post_quantum()` and `is_post_quantum(peer)`, and the constants
+  `MAX_PENDING_KEM_KEYS`, `MAX_PENDING_KEM_KEYS_PER_IP` and
+  `KEM_KEY_TIMEOUT`.
+- `fectp-core`, behind a new `post-quantum` feature that is off by default
+  because ML-KEM needs more stack than a 32 KiB microcontroller has:
+  `Initiator::post_quantum`, `write_kem_key`, `Responder::accepts_kem_key` and
+  `write_response_with_kem_key`, and `HandshakeState::initiator_psk2`,
+  `responder_psk2` and `set_psk`. `fectp` and the C ABI turn it on.
+- C ABI: `fectp_initiator_new_post_quantum`, `fectp_initiator_write_kem_key`,
+  `fectp_responder_version`, `fectp_responder_accepts_kem_key`,
+  `fectp_responder_write_response_with_kem_key` and `fectp_session_version`.
+  Python and TypeScript have the same, as `post_quantum=True` /
+  `postQuantum` on `Initiator` and methods beside it.
+
+**Changed, and possibly breaking:**
+
+- **MSRV 1.87** (was 1.85), which `ml-kem` sets.
+- **`set_handshake_reply` takes at most 42 bytes while version 2 is
+  answered**, which it is by default; the ML-KEM ciphertext takes the rest of
+  the datagram. `set_post_quantum(PostQuantum::Off)` restores 1,130.
+- **A version-2 opening frame now reaches `Responder::read_init`.** It reads
+  successfully and `write_response` then refuses it; check
+  `Responder::version()` (from C, `fectp_responder_version`).
+- `Header` has a `version` field, `FrameType` a `KemKey` variant, and
+  `ResumptionTicket` a version: `version()` and `from_key_and_version`. A
+  ticket rebuilt with `from_key` resumes in version 1.
+
+**Fixed:** a handshake reply was resent nine times, not the eight
+`HANDSHAKE_REPLIES` allows.
+
+A firmware image without the feature is 460 bytes larger (24,368 bytes of
+flash); with it, ML-KEM-768 adds 16,060.
 
 ## 0.3.2 — 2026-10-22
 

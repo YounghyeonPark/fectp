@@ -28,6 +28,7 @@ they all use `HANDSHAKE_TIMEOUT`, and all return `Result<Self>`.
 | `resume_and_send(addr, ticket, peer_public, first)` | The same, sending `first` with the handshake. |
 | `connect_psk(addr, secret)` | Pre-shared-key mode. No public keys involved. |
 | `connect_psk_and_send(addr, secret, first)` | The same, sending `first` with the handshake. |
+| `connect_post_quantum(addr, peer_public, identity, first)` | Public-key mode in protocol version 2, which mixes ML-KEM-768 into the keys so a recording stays closed to a quantum computer. Two opening datagrams rather than one; `first` (`&[]` for none) is X25519-only and **at most 1050 bytes**. The peer must answer version 2 — a 0.4 one does by default, a 0.3 one never does, and nothing falls back. |
 
 There is no way to connect without encryption. Every constructor above
 encrypts; they differ in who gets authenticated.
@@ -110,7 +111,8 @@ its retries, or if the timeout expires.
 |---|---|
 | `peer_public_key()` | The peer's authenticated static key. |
 | `peer_addr()` | Where it is. |
-| `resumption_ticket()` | A single-use ticket for resuming later. `None` once closed. |
+| `resumption_ticket()` | A single-use ticket for resuming later. `None` once closed. It resumes in the version it came from: store `ticket.version()` beside `ticket.key()`, and rebuild it with `ResumptionTicket::from_key_and_version`. |
+| `is_post_quantum()` | Whether the keys depend on ML-KEM-768 as well as X25519: opened with `connect_post_quantum`, or resumed from such a connection's ticket. |
 | `max_payload()` | Largest `send`. |
 | `max_reliable_payload()` | Largest `send_reliable` — smaller, by the message identifier. |
 | `max_fragment_payload()` | What one frame of a split message carries. |
@@ -154,7 +156,8 @@ Many peers, one socket, one event loop. Peers are named by `PeerId`.
 | `set_max_handshakes_per_second(rate)` | |
 | `set_max_migration_attempts_per_peer(rate)` | |
 | `set_ticket_lifetime(how_long)` | |
-| `set_handshake_reply(payload)` | A payload carried in the response to every handshake. |
+| `set_handshake_reply(payload)` | A payload carried in the response to every handshake. **At most 42 bytes** while version 2 is answered, which it is by default; 1130 with `PostQuantum::Off`. |
+| `set_post_quantum(setting)` | Which protocol versions this endpoint connects in and answers — see below. Refused if a handshake reply already set would not fit. |
 
 ### The loop
 
@@ -248,6 +251,23 @@ without limit. Progress happens inside `poll`.
 | `max_payload(peer)` | Largest `send` to one peer now. Moves with path MTU discovery. |
 | `unacknowledged(peer)` | Reliable messages still in flight to one peer. |
 | `outstanding_tickets()` | Resumption tickets issued and not yet redeemed. |
+| `post_quantum()` | The `PostQuantum` setting. |
+| `is_post_quantum(peer)` | Whether that session's keys depend on ML-KEM-768 as well as X25519. |
+
+### Version 2
+
+`set_post_quantum` takes a `PostQuantum`:
+
+| | connects in | answers |
+|---|---|---|
+| `Off` | version 1 | version 1 only |
+| `Accept` (the default) | version 1 | both |
+| `Connect` | version 2 | both |
+| `Require` | version 2 | version 2 only |
+
+A version-2 connect is two datagrams, resent together, and is never retried
+in version 1: a fallback an attacker could trigger by dropping frames would be
+a downgrade. Pre-shared-key mode has no version 2 and is unaffected.
 
 ---
 
@@ -378,6 +398,9 @@ where that matters there, set the ceiling to what the path carries whole.
 | `MAX_HANDSHAKES_PER_SECOND` | 512 | New sessions answered per second. Established peers are not affected. `set_max_handshakes_per_second` overrides it. |
 | `MIN_KEEPALIVE` | 100 ms | Floor under `set_keepalive`. A zero interval taken literally sends one datagram per loop pass — measured at 1,123 in 200 ms. |
 | `MIN_PEER_TIMEOUT` | 1 s | Floor under `set_peer_timeout`. Below a second nothing distinguishes a peer that has gone from one that is slow. |
+| `MAX_PENDING_KEM_KEYS` | 64 | Version-2 handshakes waiting for their second frame. Each has already authenticated its first. |
+| `MAX_PENDING_KEM_KEYS_PER_IP` | 8 | Of those, how many one IP address may hold, whatever its ports. |
+| `KEM_KEY_TIMEOUT` | 10 s | How long one waits. |
 | `MAX_MIGRATION_ATTEMPTS_PER_PEER` | 8 | Attempts a second, **per session**, to open a frame from an address that session is not filed under — what following a moved peer costs. Per session so that one peer flooding the lookup cannot stop every other peer migrating. `set_max_migration_attempts_per_peer` overrides it; zero refuses to follow peers at all. |
 
 ---

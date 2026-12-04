@@ -386,3 +386,207 @@ fn a_forged_frame_is_refused_rather_than_delivered() {
         fectp_identity_free(server);
     }
 }
+
+// ------------------------------------------------------------------ version 2
+
+/// A version-2 handshake through the ABI: two opening frames, the responder
+/// waiting for the second, and sessions that agree on keys.
+#[test]
+fn a_post_quantum_handshake_crosses_the_boundary() {
+    let server = fectp_identity_generate();
+    let client = fectp_identity_generate();
+    let mut public = [0u8; KEYLEN];
+    assert_eq!(
+        unsafe { fectp_identity_public(server, public.as_mut_ptr()) },
+        FECTP_OK
+    );
+
+    let mut initiator =
+        unsafe { fectp_initiator_new_post_quantum(client, public.as_ptr(), 0x0bad_cafe, FRAME) };
+    let mut responder = unsafe { fectp_responder_new(server, FRAME) };
+    assert!(!initiator.is_null() && !responder.is_null());
+
+    // Before the opening frame there is no KemKey to write.
+    let mut kem_key = vec![0u8; FECTP_KEM_KEY_FRAME_LEN];
+    assert_eq!(
+        unsafe { fectp_initiator_write_kem_key(initiator, kem_key.as_mut_ptr(), kem_key.len()) },
+        FECTP_ERR_PROTOCOL
+    );
+
+    let mut init = vec![0u8; 1200];
+    let n = unsafe {
+        fectp_initiator_write_init(
+            initiator,
+            b"early".as_ptr(),
+            5,
+            init.as_mut_ptr(),
+            init.len(),
+        )
+    };
+    assert!(n > 0, "write_init returned {n}");
+    init.truncate(n as usize);
+    assert_eq!(
+        unsafe {
+            fectp_initiator_write_kem_key(initiator, kem_key.as_mut_ptr(), kem_key.len() - 1)
+        },
+        FECTP_ERR_BUFFER
+    );
+    let n =
+        unsafe { fectp_initiator_write_kem_key(initiator, kem_key.as_mut_ptr(), kem_key.len()) };
+    assert_eq!(n, FECTP_KEM_KEY_FRAME_LEN as isize);
+
+    assert_eq!(unsafe { fectp_responder_version(responder) }, 1);
+    let mut early = vec![0u8; 64];
+    let n = unsafe {
+        fectp_responder_read_init(responder, init.as_ptr(), init.len(), early.as_mut_ptr(), 64)
+    };
+    assert_eq!(n, 5);
+    assert_eq!(&early[..5], b"early");
+    assert_eq!(
+        unsafe { fectp_responder_version(responder) },
+        FECTP_VERSION_2 as isize
+    );
+
+    // A version-2 handshake cannot be answered without its KemKey...
+    let mut probe = responder;
+    let mut reply = vec![0u8; 1200];
+    let mut server_session: *mut fectp_session = ptr::null_mut();
+    // ...which is asked without consuming anything.
+    let mut altered = kem_key.clone();
+    altered[100] ^= 1;
+    assert_eq!(
+        unsafe { fectp_responder_accepts_kem_key(probe, altered.as_ptr(), altered.len()) },
+        0
+    );
+    assert_eq!(
+        unsafe { fectp_responder_accepts_kem_key(probe, kem_key.as_ptr(), kem_key.len()) },
+        1
+    );
+
+    let n = unsafe {
+        fectp_responder_write_response_with_kem_key(
+            &mut probe,
+            kem_key.as_ptr(),
+            kem_key.len(),
+            b"hi".as_ptr(),
+            2,
+            reply.as_mut_ptr(),
+            reply.len(),
+            &mut server_session,
+        )
+    };
+    responder = probe;
+    assert!(n > 0, "write_response_with_kem_key returned {n}");
+    assert!(responder.is_null(), "the responder must be consumed");
+    reply.truncate(n as usize);
+    assert!(reply.len() <= 1200, "the reply fits one datagram");
+
+    let mut got = vec![0u8; 64];
+    let mut client_session: *mut fectp_session = ptr::null_mut();
+    let n = unsafe {
+        fectp_initiator_read_response(
+            &mut initiator,
+            reply.as_ptr(),
+            reply.len(),
+            got.as_mut_ptr(),
+            got.len(),
+            &mut client_session,
+        )
+    };
+    assert_eq!(n, 2, "read_response returned {n}");
+    assert_eq!(&got[..2], b"hi");
+    assert_eq!(
+        unsafe { fectp_session_version(client_session) },
+        FECTP_VERSION_2 as isize
+    );
+    assert_eq!(
+        unsafe { fectp_session_version(server_session) },
+        FECTP_VERSION_2 as isize
+    );
+
+    let mut sealed = vec![0u8; 256];
+    let n =
+        unsafe { fectp_session_seal(client_session, b"pq".as_ptr(), 2, sealed.as_mut_ptr(), 256) };
+    assert!(n > 0);
+    let mut opened = vec![0u8; 256];
+    let m = unsafe {
+        fectp_session_open(
+            server_session,
+            sealed.as_ptr(),
+            n as usize,
+            opened.as_mut_ptr(),
+            256,
+        )
+    };
+    assert_eq!(m, 2);
+    assert_eq!(&opened[..2], b"pq");
+
+    unsafe {
+        fectp_session_free(client_session);
+        fectp_session_free(server_session);
+        fectp_identity_free(client);
+        fectp_identity_free(server);
+    }
+}
+
+#[test]
+fn a_version_2_handshake_is_refused_the_version_1_reply() {
+    let server = fectp_identity_generate();
+    let client = fectp_identity_generate();
+    let mut public = [0u8; KEYLEN];
+    unsafe { fectp_identity_public(server, public.as_mut_ptr()) };
+    let initiator = unsafe { fectp_initiator_new_post_quantum(client, public.as_ptr(), 7, FRAME) };
+    let mut responder = unsafe { fectp_responder_new(server, FRAME) };
+    let mut init = vec![0u8; 1200];
+    let n =
+        unsafe { fectp_initiator_write_init(initiator, ptr::null(), 0, init.as_mut_ptr(), 1200) };
+    let mut out = vec![0u8; 1200];
+    assert_eq!(
+        unsafe {
+            fectp_responder_read_init(responder, init.as_ptr(), n as usize, out.as_mut_ptr(), 1200)
+        },
+        0
+    );
+    let mut session: *mut fectp_session = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            fectp_responder_write_response(
+                &mut responder,
+                ptr::null(),
+                0,
+                out.as_mut_ptr(),
+                1200,
+                &mut session,
+            )
+        },
+        FECTP_ERR_PROTOCOL
+    );
+    assert!(responder.is_null() && session.is_null());
+
+    // And a version-1 initiator has no KemKey to write.
+    let v1 = unsafe { fectp_initiator_new(client, public.as_ptr(), 8, FRAME) };
+    unsafe { fectp_initiator_write_init(v1, ptr::null(), 0, init.as_mut_ptr(), 1200) };
+    assert_eq!(
+        unsafe { fectp_initiator_write_kem_key(v1, out.as_mut_ptr(), 1200) },
+        FECTP_ERR_PROTOCOL
+    );
+    assert_eq!(
+        unsafe { fectp_session_version(ptr::null()) },
+        FECTP_ERR_NULL
+    );
+    assert_eq!(
+        unsafe { fectp_responder_version(ptr::null()) },
+        FECTP_ERR_NULL
+    );
+    assert_eq!(
+        unsafe { fectp_responder_accepts_kem_key(ptr::null(), out.as_ptr(), 1) },
+        FECTP_ERR_NULL
+    );
+
+    unsafe {
+        fectp_initiator_free(initiator);
+        fectp_initiator_free(v1);
+        fectp_identity_free(client);
+        fectp_identity_free(server);
+    }
+}

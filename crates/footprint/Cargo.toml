@@ -8,7 +8,7 @@ name = "fectp-footprint"
 description = "A bare-metal image that links FECTP, for measuring what it costs on a microcontroller"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.87"
 license = "BSD-3-Clause"
 publish = false
 
@@ -17,6 +17,9 @@ default = []
 # Links the same image with the protocol call removed, so the difference is
 # what FECTP costs rather than what a bare-metal Rust image costs.
 baseline = []
+# Links version 2's handshake in place of version 1's: what ML-KEM-768 adds.
+# Flash only — its 32-63 KB of stack does not fit the RAM this image models.
+post-quantum = ["fectp-core/post-quantum"]
 
 [dependencies]
 fectp-core = { path = "../fectp-core" }

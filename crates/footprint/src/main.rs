@@ -79,7 +79,7 @@ fn exercise() -> u32 {
 }
 
 /// Runs a whole session so the linker keeps every part of the protocol.
-#[cfg(not(feature = "baseline"))]
+#[cfg(not(any(feature = "baseline", feature = "post-quantum")))]
 fn exercise() -> u32 {
     let mut rng = Counter(0x2545_F491_4F6C_DD1D);
     let mut total: u32 = 0;
@@ -130,6 +130,83 @@ fn exercise() -> u32 {
 
     // The codec header, which is the part of the coding path a constrained
     // peer still has to parse even when it advertises no transforms.
+    let header = CodecHeader {
+        transform: Transform::I16Delta,
+        entropy: Entropy::None,
+        param: 4,
+        original_len: 256,
+    };
+    let mut coded = [0u8; 8];
+    if header.encode(&mut coded).is_ok() {
+        if let Ok(back) = CodecHeader::decode(&coded) {
+            total = total.wrapping_add(u32::from(back.original_len));
+        }
+    }
+
+    total
+}
+
+/// Version 2's handshake in place of version 1's, so that subtracting the
+/// default build leaves what ML-KEM-768 costs in flash.
+///
+/// A separate function rather than `cfg` inside [`exercise`]: rearranging the
+/// version-1 harness to share code moved the default image by 208 bytes,
+/// which is the harness, not FECTP.
+#[cfg(all(not(feature = "baseline"), feature = "post-quantum"))]
+fn exercise() -> u32 {
+    use fectp_core::session::KEM_KEY_FRAME_LEN;
+
+    let mut rng = Counter(0x2545_F491_4F6C_DD1D);
+    let mut total: u32 = 0;
+
+    let server_key = Keypair::generate(&mut rng);
+    let server_public = *server_key.public();
+    let client_key = Keypair::generate(&mut rng);
+    let caps = Capabilities::minimal(1200);
+
+    let mut msg1 = [0u8; 512];
+    let mut kem_key = [0u8; KEM_KEY_FRAME_LEN];
+    let mut msg2 = [0u8; 1200];
+    let mut plain = [0u8; 512];
+
+    let Ok(mut initiator) = Initiator::post_quantum(client_key, server_public, 0x1234_5678, caps)
+    else {
+        return 0;
+    };
+    let Ok(n1) = initiator.write_init(&mut rng, b"hello", &mut msg1) else {
+        return 0;
+    };
+    let Ok(k) = initiator.write_kem_key(&mut kem_key) else {
+        return 0;
+    };
+    total = total.wrapping_add((n1 + k) as u32);
+
+    let mut responder = Responder::new(server_key, caps);
+    let Ok(zero_rtt) = responder.read_init(&msg1[..n1], &mut plain) else {
+        return 0;
+    };
+    total = total.wrapping_add(zero_rtt as u32);
+    let Ok((mut server, n2)) =
+        responder.write_response_with_kem_key(&mut rng, &kem_key, b"hi", &mut msg2)
+    else {
+        return 0;
+    };
+    total = total.wrapping_add(n2 as u32);
+
+    let Ok((mut client, replied)) = initiator.read_response(&msg2[..n2], &mut plain) else {
+        return 0;
+    };
+    total = total.wrapping_add(replied as u32);
+
+    let mut frame = [0u8; 512];
+    let Ok(sealed) = client.seal(b"steady state", 0, &mut frame) else {
+        return total;
+    };
+    let Ok(opened) = server.open(&mut frame[..sealed]) else {
+        return total;
+    };
+    total = total.wrapping_add(opened.len as u32);
+
     let header = CodecHeader {
         transform: Transform::I16Delta,
         entropy: Entropy::None,

@@ -34,6 +34,13 @@ fn the_documented_constants_are_the_real_ones() {
         "API.md says 10 s"
     );
     assert_eq!(fectp::HANDSHAKE_ATTEMPTS, 4, "API.md says 4");
+    assert_eq!(fectp::MAX_PENDING_KEM_KEYS, 64, "API.md says 64");
+    assert_eq!(fectp::MAX_PENDING_KEM_KEYS_PER_IP, 8, "API.md says 8");
+    assert_eq!(
+        fectp::KEM_KEY_TIMEOUT,
+        Duration::from_secs(10),
+        "API.md says 10 s"
+    );
 }
 
 /// API.md — "Sending": two calls, each naming the payload's shape.

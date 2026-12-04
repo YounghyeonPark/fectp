@@ -113,7 +113,7 @@ use fectp_core::frame::HEADER_LEN;
 use fectp_core::reliability::MessageId;
 use fectp_core::session::{
     preshared_key, Initiator, ResumeInitiator, ResumptionTicket, Session, INITIATOR_OVERHEAD,
-    PATH_TOKEN_LEN,
+    INITIATOR_PQ_OVERHEAD, KEM_KEY_FRAME_LEN, PATH_TOKEN_LEN,
 };
 use fectp_core::{Keypair, PublicKey, Transport};
 // `StaticKey` and `DHLEN` arrive through the `pub use` below.
@@ -122,8 +122,9 @@ use zeroize::Zeroize;
 
 pub use compress::PayloadType;
 pub use endpoint::{
-    Endpoint, Event, PeerId, HANDSHAKE_ATTEMPTS, MAX_HANDSHAKES_PER_SECOND,
-    MAX_MIGRATION_ATTEMPTS_PER_PEER, MAX_PEERS, MIN_KEEPALIVE, MIN_PEER_TIMEOUT,
+    Endpoint, Event, PeerId, PostQuantum, HANDSHAKE_ATTEMPTS, KEM_KEY_TIMEOUT,
+    MAX_HANDSHAKES_PER_SECOND, MAX_MIGRATION_ATTEMPTS_PER_PEER, MAX_PEERS, MAX_PENDING_KEM_KEYS,
+    MAX_PENDING_KEM_KEYS_PER_IP, MIN_KEEPALIVE, MIN_PEER_TIMEOUT,
 };
 pub use fectp_core::codec::{CODECS_CORE as CORE_CODECS, CODEC_HEADER_LEN as CODEC_OVERHEAD};
 pub use pipeline::MAX_QUEUED;
@@ -169,6 +170,9 @@ pub use rendezvous::Rendezvous;
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub use fectp_core::fragment::{MAX_FRAGMENTS, MAX_MESSAGE_LEN};
+/// The protocol versions: [`VERSION`] is X25519 alone, [`VERSION_2`] mixes in
+/// ML-KEM-768. What [`Ticket::version`] and [`PostQuantum`] speak of.
+pub use fectp_core::frame::{VERSION, VERSION_2};
 pub use fectp_core::reliability::{
     INITIAL_CWND, MAX_IN_FLIGHT as MAX_UNACKED, MAX_RETRIES, MIN_CWND,
 };
@@ -252,11 +256,19 @@ const HANDSHAKE_RETRY_MS: u64 = 250;
 /// (D71). A `Connection` is one blocking call with nothing before or after it,
 /// so there is nowhere to keep what a path measured and nothing to keep it
 /// from: the first handshake to an address is the only handshake there is.
-fn exchange_handshake(transport: &mut UdpTransport, frame: &[u8], rx: &mut [u8]) -> Result<usize> {
+fn exchange_handshake(
+    transport: &mut UdpTransport,
+    frames: &[&[u8]],
+    rx: &mut [u8],
+) -> Result<usize> {
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
 
     for attempt in 1u64.. {
-        transport.send(frame)?;
+        // Version 2's first flight is two frames, and they go together every
+        // time: a responder holds nothing for a `KemKey` that arrives alone.
+        for frame in frames {
+            transport.send(frame)?;
+        }
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -782,10 +794,45 @@ impl Core {
     ) -> Result<Self> {
         let mut transport = UdpTransport::connect(resolve(addr)?)?;
         transport.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        let mut conn = Self::handshake(transport, peer_public, identity, zero_rtt)?;
+        let mut conn = Self::handshake(transport, peer_public, identity, zero_rtt, false)?;
         // The handshake's deadline is not the caller's; `recv` gets its own.
         conn.set_read_timeout(None)?;
         Ok(conn)
+    }
+
+    /// Connects in protocol version 2, which mixes ML-KEM-768 into the
+    /// handshake so that a recording of the session cannot be opened later by
+    /// solving X25519 alone.
+    ///
+    /// Otherwise [`connect_and_send`](Self::connect_and_send), with two
+    /// differences. The opening flight is two datagrams rather than one. And
+    /// `zero_rtt` is protected by X25519 only — ML-KEM has not run when it is
+    /// sealed — so it gets none of the quantum protection the session does;
+    /// it is also limited to 1,050 bytes.
+    ///
+    /// The peer has to answer version 2: a 0.4 endpoint does by default, and
+    /// a 0.3 one never will. There is no fallback to version 1, because a
+    /// fallback an attacker could trigger by dropping frames would be a
+    /// downgrade; a peer that does not answer is a timeout, as any silent
+    /// peer is.
+    pub fn connect_post_quantum(
+        addr: impl ToSocketAddrs,
+        peer_public: &PublicKey,
+        identity: &Identity,
+        zero_rtt: &[u8],
+    ) -> Result<Self> {
+        let mut transport = UdpTransport::connect(resolve(addr)?)?;
+        transport.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        let mut conn = Self::handshake(transport, peer_public, identity, zero_rtt, true)?;
+        conn.set_read_timeout(None)?;
+        Ok(conn)
+    }
+
+    /// Whether this connection's keys depend on ML-KEM-768 as well as X25519:
+    /// it was opened with [`connect_post_quantum`](Self::connect_post_quantum),
+    /// or resumed from a ticket of one that was.
+    pub fn is_post_quantum(&self) -> bool {
+        self.peer.session.version() == fectp_core::frame::VERSION_2
     }
 
     /// Connects with a long-term key that lives outside this process.
@@ -806,7 +853,7 @@ impl Core {
     ) -> Result<Self> {
         let mut transport = UdpTransport::connect(resolve(addr)?)?;
         transport.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        let mut conn = Self::handshake(transport, peer_public, key.into(), zero_rtt)?;
+        let mut conn = Self::handshake(transport, peer_public, key.into(), zero_rtt, false)?;
         conn.set_read_timeout(None)?;
         Ok(conn)
     }
@@ -815,7 +862,12 @@ impl Core {
     ///
     /// Store `*ticket.key()` — 32 bytes — alongside the peer's public key, in
     /// flash on a constrained device, and hand both to
-    /// [`resume`](Self::resume) next time.
+    /// [`resume`](Self::resume) next time. A ticket from a post-quantum
+    /// connection needs its [`version`](ResumptionTicket::version) stored too,
+    /// and rebuilding with
+    /// [`from_key_and_version`](ResumptionTicket::from_key_and_version):
+    /// rebuilt from the key alone it asks for a version-1 resumption, which
+    /// the peer refuses.
     ///
     /// Tickets are single use. Each resumption yields a fresh one, which must
     /// replace the stored value or the next attempt will be refused.
@@ -877,7 +929,7 @@ impl Core {
         )?;
 
         let n = initiator.write_init(&mut OsRng, zero_rtt, &mut tx)?;
-        let n = exchange_handshake(&mut transport, &tx[..n], &mut rx)?;
+        let n = exchange_handshake(&mut transport, &[&tx[..n]], &mut rx)?;
         let (session, len) = initiator.read_response(&rx[..n], &mut scratch)?;
         let reply = scratch[..len].to_vec();
 
@@ -935,7 +987,7 @@ impl Core {
             local_capabilities(),
         )?;
         let n = initiator.write_init(&mut OsRng, zero_rtt, &mut tx)?;
-        let n = exchange_handshake(&mut transport, &tx[..n], &mut rx)?;
+        let n = exchange_handshake(&mut transport, &[&tx[..n]], &mut rx)?;
         let (session, len) = initiator.read_response(&rx[..n], &mut scratch)?;
         let reply = scratch[..len].to_vec();
 
@@ -962,20 +1014,36 @@ impl Core {
         peer_public: &PublicKey,
         key: S,
         zero_rtt: &[u8],
+        post_quantum: bool,
     ) -> Result<Self> {
         let size = transport.max_datagram_size();
+        let overhead = if post_quantum {
+            INITIATOR_PQ_OVERHEAD
+        } else {
+            INITIATOR_OVERHEAD
+        };
         // Sized for a path nothing is known about yet; `rx` stays at the
         // ceiling, because that is what this side has told the peer it can
         // receive.
-        let mut tx = opening_frame(size.min(udp::BASE_DATAGRAM), INITIATOR_OVERHEAD, zero_rtt)?;
+        let mut tx = opening_frame(size.min(udp::BASE_DATAGRAM), overhead, zero_rtt)?;
         let mut rx = vec![0u8; size];
         let mut scratch = vec![0u8; size];
 
-        let mut initiator =
-            Initiator::new(key, *peer_public, OsRng.next_u32(), local_capabilities())?;
+        let session_id = OsRng.next_u32();
+        let mut initiator = if post_quantum {
+            Initiator::post_quantum(key, *peer_public, session_id, local_capabilities())?
+        } else {
+            Initiator::new(key, *peer_public, session_id, local_capabilities())?
+        };
 
         let n = initiator.write_init(&mut OsRng, zero_rtt, &mut tx)?;
-        let n = exchange_handshake(&mut transport, &tx[..n], &mut rx)?;
+        let mut kem_key = [0u8; KEM_KEY_FRAME_LEN];
+        let n = if post_quantum {
+            initiator.write_kem_key(&mut kem_key)?;
+            exchange_handshake(&mut transport, &[&tx[..n], &kem_key], &mut rx)?
+        } else {
+            exchange_handshake(&mut transport, &[&tx[..n]], &mut rx)?
+        };
         let (session, len) = initiator.read_response(&rx[..n], &mut scratch)?;
         let reply = scratch[..len].to_vec();
 
@@ -1224,6 +1292,36 @@ impl Connection {
             identity,
             zero_rtt,
         )?)
+    }
+
+    /// Connects in protocol version 2, mixing ML-KEM-768 into the handshake.
+    ///
+    /// A recording of the session cannot be opened later by solving X25519
+    /// alone. Otherwise [`connect_and_send`](Self::connect_and_send), except
+    /// that the opening flight is two datagrams, and `zero_rtt` — at most
+    /// 1,050 bytes — is protected by X25519 only, because ML-KEM has not run
+    /// when it is sealed. Pass `&[]` for none.
+    ///
+    /// The peer has to answer version 2: a 0.4 endpoint does by default, and
+    /// a 0.3 one never will. There is no fallback to version 1, because one
+    /// an attacker could trigger by dropping frames would be a downgrade.
+    pub fn connect_post_quantum(
+        addr: impl ToSocketAddrs,
+        peer_public: &PublicKey,
+        identity: &Identity,
+        zero_rtt: &[u8],
+    ) -> Result<Self> {
+        Self::wrap(Core::connect_post_quantum(
+            addr,
+            peer_public,
+            identity,
+            zero_rtt,
+        )?)
+    }
+
+    /// Whether this connection's keys depend on ML-KEM-768 as well as X25519.
+    pub fn is_post_quantum(&self) -> Result<bool> {
+        Ok(self.core()?.is_post_quantum())
     }
 
     /// Connects with a long-term key that lives outside this process.

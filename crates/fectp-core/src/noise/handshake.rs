@@ -11,12 +11,30 @@
 //! The responder's static public key is known to the initiator in advance,
 //! which is what lets the first message already carry encrypted application
 //! data.
+//!
+//! The same state also runs `IKpsk2`, version 2's full handshake:
+//!
+//! ```text
+//! IKpsk2:
+//!   <- s
+//!   ...
+//!   -> e, es, s, ss
+//!   <- e, ee, se, psk
+//! ```
+//!
+//! The pre-shared key there is not pre-shared: it is the ML-KEM shared secret,
+//! which neither side knows until the responder has encapsulated. That is why
+//! it enters at the end of message 2 and is supplied with
+//! [`HandshakeState::set_psk`] rather than at construction.
 
 use rand_core::{CryptoRng, RngCore};
 
+use zeroize::Zeroizing;
+
 use super::cipher::{CipherState, TAGLEN};
+use super::resume::PSK_LEN;
 use super::symmetric::SymmetricState;
-use super::PROTOCOL_NAME;
+use super::{PQ_PROTOCOL_NAME, PROTOCOL_NAME};
 use crate::error::{Error, Result};
 use crate::keys::{Keypair, PublicKey, StaticKey, DHLEN};
 
@@ -70,11 +88,20 @@ pub struct HandshakeState<S: StaticKey = Keypair> {
     rs: Option<PublicKey>,
     re: Option<PublicKey>,
     step: Step,
+    /// Whether this is `IKpsk2` rather than `IK`.
+    psk_pattern: bool,
+    /// The `psk2` key, once the caller has it. Wiped when dropped, whether or
+    /// not the handshake got as far as using it.
+    psk: Option<Zeroizing<[u8; PSK_LEN]>>,
 }
 
 impl<S: StaticKey> HandshakeState<S> {
-    fn init(role: Role, s: S, rs: Option<PublicKey>, prologue: &[u8]) -> Self {
-        let mut sym = SymmetricState::new(PROTOCOL_NAME);
+    fn init(role: Role, s: S, rs: Option<PublicKey>, prologue: &[u8], psk_pattern: bool) -> Self {
+        let mut sym = SymmetricState::new(if psk_pattern {
+            PQ_PROTOCOL_NAME
+        } else {
+            PROTOCOL_NAME
+        });
         sym.mix_hash(prologue);
         // Pre-message `<- s`: both sides absorb the responder's static key.
         match role {
@@ -92,7 +119,35 @@ impl<S: StaticKey> HandshakeState<S> {
                 Role::Initiator => Step::AwaitingMessage2,
                 Role::Responder => Step::AwaitingMessage1,
             },
+            psk_pattern,
+            psk: None,
         }
+    }
+
+    /// Whether this is `IKpsk2`. Constant `false` without the `post-quantum`
+    /// feature, so an image that cannot speak version 2 carries none of it.
+    #[inline(always)]
+    fn is_psk_pattern(&self) -> bool {
+        cfg!(feature = "post-quantum") && self.psk_pattern
+    }
+
+    /// An `e` token. In a pre-shared-key pattern the ephemeral also goes into
+    /// the chaining key — in every message, not only the one carrying `psk`.
+    fn mix_ephemeral(&mut self, public: &[u8]) {
+        if self.is_psk_pattern() {
+            self.sym.mix_ephemeral_with_psk(public);
+        } else {
+            self.sym.mix_hash(public);
+        }
+    }
+
+    /// The `psk` token at the end of message 2, when there is one.
+    fn mix_psk(&mut self) -> Result<()> {
+        if self.is_psk_pattern() {
+            let psk = self.psk.take().ok_or(Error::HandshakeState)?;
+            self.sym.mix_key_and_hash(&psk[..]);
+        }
+        Ok(())
     }
 
     /// Starts a handshake as the initiator.
@@ -100,12 +155,41 @@ impl<S: StaticKey> HandshakeState<S> {
     /// `remote_static` is the responder's public key, which must already be
     /// known; obtaining it is out of scope for the protocol.
     pub fn initiator(s: S, remote_static: PublicKey, prologue: &[u8]) -> Self {
-        Self::init(Role::Initiator, s, Some(remote_static), prologue)
+        Self::init(Role::Initiator, s, Some(remote_static), prologue, false)
     }
 
     /// Starts a handshake as the responder.
     pub fn responder(s: S, prologue: &[u8]) -> Self {
-        Self::init(Role::Responder, s, None, prologue)
+        Self::init(Role::Responder, s, None, prologue, false)
+    }
+
+    /// Starts an `IKpsk2` handshake as the initiator.
+    ///
+    /// [`set_psk`](Self::set_psk) must be called before message 2 is read.
+    #[cfg(feature = "post-quantum")]
+    pub fn initiator_psk2(s: S, remote_static: PublicKey, prologue: &[u8]) -> Self {
+        Self::init(Role::Initiator, s, Some(remote_static), prologue, true)
+    }
+
+    /// Starts an `IKpsk2` handshake as the responder.
+    ///
+    /// [`set_psk`](Self::set_psk) must be called before message 2 is written.
+    #[cfg(feature = "post-quantum")]
+    pub fn responder_psk2(s: S, prologue: &[u8]) -> Self {
+        Self::init(Role::Responder, s, None, prologue, true)
+    }
+
+    /// Supplies the key the `psk` token at the end of message 2 mixes in.
+    ///
+    /// Fails with [`Error::HandshakeState`] on an `IK` handshake, which has no
+    /// such token, or once message 2 is done.
+    #[cfg(feature = "post-quantum")]
+    pub fn set_psk(&mut self, psk: &[u8; PSK_LEN]) -> Result<()> {
+        if !self.is_psk_pattern() || self.step == Step::Done {
+            return Err(Error::HandshakeState);
+        }
+        self.psk = Some(Zeroizing::new(*psk));
+        Ok(())
     }
 
     /// The long-term key this handshake was built with.
@@ -183,7 +267,7 @@ impl<S: StaticKey> HandshakeState<S> {
         // -> e
         let e = Keypair::generate(rng);
         out[..DHLEN].copy_from_slice(e.public());
-        self.sym.mix_hash(&out[..DHLEN]);
+        self.mix_ephemeral(e.public());
 
         // -> es
         self.sym.mix_key(&e.dh(&rs));
@@ -221,7 +305,7 @@ impl<S: StaticKey> HandshakeState<S> {
         // <- e
         let mut re = [0u8; DHLEN];
         re.copy_from_slice(&msg[..DHLEN]);
-        self.sym.mix_hash(&re);
+        self.mix_ephemeral(&re);
 
         // <- es
         self.sym.mix_key(&self.s.dh(&re)?);
@@ -285,6 +369,11 @@ impl<S: StaticKey> HandshakeState<S> {
         if self.role != Role::Responder || self.step != Step::AwaitingMessage2 {
             return Err(Error::HandshakeState);
         }
+        // Refused before anything is mixed, so the caller can supply the key
+        // and try again.
+        if self.is_psk_pattern() && self.psk.is_none() {
+            return Err(Error::HandshakeState);
+        }
         let total = MSG2_OVERHEAD
             .checked_add(payload_len)
             .ok_or(Error::PayloadTooLarge)?;
@@ -297,13 +386,16 @@ impl<S: StaticKey> HandshakeState<S> {
         // -> e
         let e = Keypair::generate(rng);
         out[..DHLEN].copy_from_slice(e.public());
-        self.sym.mix_hash(&out[..DHLEN]);
+        self.mix_ephemeral(e.public());
 
         // -> ee
         self.sym.mix_key(&e.dh(&re));
 
         // -> se: responder mixes its ephemeral with the initiator's static.
         self.sym.mix_key(&e.dh(&rs));
+
+        // -> psk, in IKpsk2 only.
+        self.mix_psk()?;
 
         // -> payload
         self.sym
@@ -324,20 +416,25 @@ impl<S: StaticKey> HandshakeState<S> {
         if msg.len() < MSG2_OVERHEAD {
             return Err(Error::MessageTooShort);
         }
-        let e = self.e.as_ref().ok_or(Error::HandshakeState)?;
+        if self.e.is_none() || (self.is_psk_pattern() && self.psk.is_none()) {
+            return Err(Error::HandshakeState);
+        }
 
         // <- e
         let mut re = [0u8; DHLEN];
         re.copy_from_slice(&msg[..DHLEN]);
-        self.sym.mix_hash(&re);
+        self.mix_ephemeral(&re);
 
         // <- ee
-        let ee = e.dh(&re);
+        let ee = self.e.as_ref().ok_or(Error::HandshakeState)?.dh(&re);
         self.sym.mix_key(&ee);
 
         // <- se: initiator mixes its static with the responder's ephemeral.
         let se = self.s.dh(&re)?;
         self.sym.mix_key(&se);
+
+        // <- psk, in IKpsk2 only.
+        self.mix_psk()?;
 
         // <- payload
         let ct = &msg[DHLEN..];

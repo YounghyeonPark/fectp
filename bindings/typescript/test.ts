@@ -22,11 +22,13 @@ import {
   FectpError,
   Identity,
   Initiator,
+  KEM_KEY_FRAME_LEN,
   KEY_LEN,
   KeyUnavailable,
   ProtocolError,
   Responder,
   Session,
+  VERSION_2,
 } from "./fectp.ts";
 
 /** A full handshake, returning both sessions and what each side received. */
@@ -302,4 +304,53 @@ test("the key function is held until FECTP lets it go", () => {
   initiator.close();
   assert.equal(_heldKeyCount(), before, "released once nothing can call it");
   ordinary.close();
+});
+
+// ---------------------------------------------------------------- version 2
+
+test("a version-2 handshake completes with two opening frames", () => {
+  const serverId = Identity.generate();
+  const initiator = new Initiator(Identity.generate(), serverId.publicKey, 7, 1200, true);
+  const responder = new Responder(serverId);
+
+  const opening = initiator.writeInit(new TextEncoder().encode("early"));
+  const kemKey = initiator.writeKemKey();
+  assert.equal(kemKey.length, KEM_KEY_FRAME_LEN);
+  assert.deepEqual(initiator.writeKemKey(), kemKey, "the same bytes every time");
+
+  assert.equal(new TextDecoder().decode(responder.readInit(opening)), "early");
+  assert.equal(responder.version, VERSION_2);
+  const altered = new Uint8Array(kemKey);
+  altered[100] ^= 1;
+  assert.equal(responder.acceptsKemKey(altered), false);
+  assert.equal(responder.acceptsKemKey(kemKey), true);
+
+  const { session: server, frame } = responder.writeResponseWithKemKey(
+    kemKey,
+    new TextEncoder().encode("hi"),
+  );
+  assert.ok(frame.length <= 1200);
+  const { session: client, payload } = initiator.readResponse(frame);
+  assert.equal(new TextDecoder().decode(payload), "hi");
+  assert.equal(client.version, VERSION_2);
+  assert.equal(server.version, VERSION_2);
+  const up = new TextEncoder().encode("up");
+  assert.deepEqual(server.open(client.seal(up)), up);
+  client.close();
+  server.close();
+});
+
+test("a version-2 handshake is refused the version-1 reply", () => {
+  const serverId = Identity.generate();
+  const initiator = new Initiator(Identity.generate(), serverId.publicKey, 8, 1200, true);
+  const responder = new Responder(serverId);
+  responder.readInit(initiator.writeInit());
+  assert.throws(() => responder.writeResponse(), ProtocolError);
+  assert.throws(() => responder.version, FectpError, "consumed either way");
+
+  const v1 = new Initiator(Identity.generate(), serverId.publicKey, 9);
+  v1.writeInit();
+  assert.throws(() => v1.writeKemKey(), ProtocolError);
+  v1.close();
+  initiator.close();
 });

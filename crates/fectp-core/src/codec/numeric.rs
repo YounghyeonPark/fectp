@@ -76,7 +76,7 @@ fn frame_layout(len: usize, channels: usize, width: usize) -> Result<usize> {
         return Err(Error::BadHeader);
     }
     let stride = channels * width;
-    if len % stride != 0 {
+    if !len.is_multiple_of(stride) {
         // A partial frame would leave the channel assignment ambiguous.
         return Err(Error::BadHeader);
     }

@@ -21,11 +21,18 @@ chacha20poly1305.workspace = true
 blake2.workspace = true
 zeroize.workspace = true
 rand_core.workspace = true
+# ML-KEM-768 for the version-2 handshake. Optional because it needs 30-40 KB
+# of stack per operation, which the microcontrollers this crate targets do
+# not have; see docs/SPEC-v2.md section 5.
+ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize"], optional = true }
 
 [features]
 default = []
 # Enables std-only conveniences (error impl, Vec-based helpers).
 std = ["chacha20poly1305/std", "rand_core/std"]
+# Version 2: the full handshake also runs ML-KEM-768, so a recorded session
+# stays closed to a future quantum computer. Off by default; see above.
+post-quantum = ["dep:ml-kem"]
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }

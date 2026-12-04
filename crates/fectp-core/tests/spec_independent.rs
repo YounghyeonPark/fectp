@@ -197,7 +197,7 @@ mod spec {
             return Err("channel count must be at least 1");
         }
         let stride = channels * width;
-        if input.len() % stride != 0 {
+        if !input.len().is_multiple_of(stride) {
             return Err("length is not a multiple of C * W");
         }
         let samples = input.len() / stride;
@@ -227,7 +227,7 @@ mod spec {
             return Err("channel count must be at least 1");
         }
         let stride = channels * width;
-        if original_len % stride != 0 {
+        if !original_len.is_multiple_of(stride) {
             return Err("length is not a multiple of C * W");
         }
         let samples = original_len / stride;
@@ -355,8 +355,14 @@ fn frame_headers_agree_in_both_directions() {
 /// §3.1 and §3.2 say what MUST be rejected. Both sides must reject the same set.
 #[test]
 fn both_reject_the_same_headers() {
-    // Every version but 1.
-    for version in [0u8, 2, 3, 15] {
+    // Every version but 1 — and 2, which a build with `post-quantum` speaks
+    // and `version_2_is_spoken_only_where_the_spec_says` covers.
+    let versions: &[u8] = if cfg!(feature = "post-quantum") {
+        &[0, 3, 15]
+    } else {
+        &[0, 2, 3, 15]
+    };
+    for &version in versions {
         let mut frame = spec::encode_header(3, 0, 7, 9);
         frame[0] = (version << 4) | 3;
         assert!(
@@ -660,4 +666,38 @@ fn byte_transposition_agrees_in_both_directions() {
             assert_eq!(spec_back, input);
         }
     }
+}
+
+/// `docs/SPEC-v2.md` §3.1: version 2 is version 1's type table plus type
+/// 14, `KemKey`, which a version-1 header must still refuse.
+#[cfg(feature = "post-quantum")]
+#[test]
+fn version_2_is_spoken_only_where_the_spec_says() {
+    use fectp_core::frame::FrameType;
+
+    for &frame_type in spec::TYPES.iter().chain(&[14]) {
+        let mut frame = spec::encode_header(frame_type, 0, 7, 9);
+        frame[0] = (2 << 4) | frame_type;
+        let header = Header::decode(&frame)
+            .unwrap_or_else(|e| panic!("SPEC-v2 §3.1: version 2 type {frame_type}: {e:?}"));
+        assert_eq!(header.version, 2);
+        let mut round = [0u8; HEADER_LEN];
+        header.encode(&mut round).expect("encode");
+        assert_eq!(
+            round, frame,
+            "version 2 type {frame_type} does not round-trip"
+        );
+    }
+
+    let kem_key_in_version_1 = spec::encode_header(14, 0, 7, 9);
+    assert!(
+        Header::decode(&kem_key_in_version_1).is_err(),
+        "type 14 is version 2's alone"
+    );
+    assert!(
+        Header::versioned(FrameType::KemKey, 7, 1)
+            .encode(&mut [0u8; HEADER_LEN])
+            .is_err(),
+        "and we must not write it in version 1 either"
+    );
 }
