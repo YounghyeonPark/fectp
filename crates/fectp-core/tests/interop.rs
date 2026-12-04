@@ -29,7 +29,9 @@ fn our_initiator_talks_to_snow_responder() {
     let mut ours = HandshakeState::initiator(initiator_kp, responder_public, PROLOGUE);
     let mut theirs = Builder::new(PARAMS.parse().unwrap())
         .local_private_key(&RESPONDER_SECRET)
+        .unwrap()
         .prologue(PROLOGUE)
+        .unwrap()
         .build_responder()
         .expect("snow responder");
 
@@ -91,8 +93,11 @@ fn snow_initiator_talks_to_our_responder() {
 
     let mut theirs = Builder::new(PARAMS.parse().unwrap())
         .local_private_key(&INITIATOR_SECRET)
+        .unwrap()
         .remote_public_key(&responder_public)
+        .unwrap()
         .prologue(PROLOGUE)
+        .unwrap()
         .build_initiator()
         .expect("snow initiator");
     let mut ours = HandshakeState::responder(responder_kp, PROLOGUE);
@@ -140,7 +145,9 @@ fn wrong_responder_key_is_rejected() {
     );
     let mut theirs = Builder::new(PARAMS.parse().unwrap())
         .local_private_key(&RESPONDER_SECRET)
+        .unwrap()
         .prologue(PROLOGUE)
+        .unwrap()
         .build_responder()
         .expect("snow responder");
 
@@ -167,7 +174,9 @@ fn prologue_mismatch_is_rejected() {
     );
     let mut theirs = Builder::new(PARAMS.parse().unwrap())
         .local_private_key(&RESPONDER_SECRET)
+        .unwrap()
         .prologue(b"prologue-b")
+        .unwrap()
         .build_responder()
         .expect("snow responder");
 
@@ -207,7 +216,9 @@ fn our_resume_initiator_talks_to_snow() {
     let mut ours = ResumeHandshake::initiator(&PSK, PROLOGUE);
     let mut theirs = Builder::new(RESUME_PARAMS.parse().unwrap())
         .prologue(PROLOGUE)
+        .unwrap()
         .psk(0, &PSK)
+        .unwrap()
         .build_responder()
         .expect("snow responder");
 
@@ -243,7 +254,9 @@ fn our_resume_initiator_talks_to_snow() {
 fn snow_resume_initiator_talks_to_us() {
     let mut theirs = Builder::new(RESUME_PARAMS.parse().unwrap())
         .prologue(PROLOGUE)
+        .unwrap()
         .psk(0, &PSK)
+        .unwrap()
         .build_initiator()
         .expect("snow initiator");
     let mut ours = ResumeHandshake::responder(&PSK, PROLOGUE);
@@ -280,7 +293,9 @@ fn a_mismatched_resumption_key_is_rejected() {
     let mut ours = ResumeHandshake::initiator(&[0xEE; 32], PROLOGUE);
     let mut theirs = Builder::new(RESUME_PARAMS.parse().unwrap())
         .prologue(PROLOGUE)
+        .unwrap()
         .psk(0, &PSK)
+        .unwrap()
         .build_responder()
         .expect("snow responder");
 
@@ -364,8 +379,11 @@ fn our_ikpsk2_initiator_talks_to_snow() {
     );
     let mut theirs = Builder::new(PSK2_PARAMS.parse().unwrap())
         .local_private_key(&RESPONDER_SECRET)
+        .unwrap()
         .prologue(PROLOGUE)
+        .unwrap()
         .psk(2, &PSK2)
+        .unwrap()
         .build_responder()
         .expect("snow responder");
 
@@ -417,9 +435,13 @@ fn snow_ikpsk2_initiator_talks_to_us() {
     let responder_public = *responder_kp.public();
     let mut theirs = Builder::new(PSK2_PARAMS.parse().unwrap())
         .local_private_key(&INITIATOR_SECRET)
+        .unwrap()
         .remote_public_key(&responder_public)
+        .unwrap()
         .prologue(PROLOGUE)
+        .unwrap()
         .psk(2, &PSK2)
+        .unwrap()
         .build_initiator()
         .expect("snow initiator");
     let mut ours = HandshakeState::responder_psk2(responder_kp, PROLOGUE);
@@ -460,8 +482,11 @@ fn a_different_psk2_key_is_refused() {
     );
     let mut theirs = Builder::new(PSK2_PARAMS.parse().unwrap())
         .local_private_key(&RESPONDER_SECRET)
+        .unwrap()
         .prologue(PROLOGUE)
+        .unwrap()
         .psk(2, &PSK2)
+        .unwrap()
         .build_responder()
         .expect("snow responder");
     let mut wire = [0u8; 1024];

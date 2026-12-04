@@ -4911,6 +4911,11 @@ with it `rand_core` 0.10 for every generator FECTP takes. The ignore is gone.
   `kem.rs` drew its randomness from the 0.6 generator the caller passed and
   fed `ml-kem`'s deterministic entry points. Those entry points stay, for the
   64-byte seed they let an initiator hold instead of a 2,400-byte key.
+- **`snow` moves to 0.10 too.** The interop tests check the handshake against
+  it, and 0.9 still pulled in `curve25519-dalek` 4, so the advisory stayed in
+  `Cargo.lock` through a dev-dependency. The first push of this change failed
+  `audit.yml` on exactly that. 0.10's builder returns `Result` from each step;
+  nothing else changed for the tests.
 - **Wiping is unchanged and now declared.** `StaticSecret` still zeroes on
   drop under the `zeroize` feature, which `secret_wiping.rs` shows rather than
   assumes; version 3 also implements `ZeroizeOnDrop`, which 2.0.1 did not

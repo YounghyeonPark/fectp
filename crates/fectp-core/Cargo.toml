@@ -36,5 +36,5 @@ post-quantum = ["dep:ml-kem"]
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
-snow = "0.9"
+snow = "0.10"
 getrandom = { workspace = true }
