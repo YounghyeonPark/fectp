@@ -19,8 +19,9 @@ all-features = true
 # The version is what a published crate depends on; the path is what this
 # workspace builds against. Both are needed — crates.io refuses a dependency
 # with no version requirement.
-fectp-core = { path = "../fectp-core", version = "0.4.0", features = ["std", "post-quantum"] }
-rand_core = { workspace = true, features = ["std", "getrandom"] }
+fectp-core = { path = "../fectp-core", version = "0.5.0", features = ["std", "post-quantum"] }
+rand_core = { workspace = true }
+getrandom = { workspace = true }
 # So `Identity` can wipe its secret when it is dropped; a plain [u8; 32] has
 # no destructor, and the secret outlived the value that owned it.
 zeroize = { workspace = true }
@@ -45,7 +46,6 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 # layer directly: the identifier is chosen by the initiator, and choosing it
 # is the precondition for the collision this guards against.
 fectp-core = { path = "../fectp-core" }
-rand_core = { version = "0.6", features = ["getrandom"] }
 
 [features]
 default = []

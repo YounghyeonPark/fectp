@@ -1290,7 +1290,8 @@ mod hostile_fragment {
     use fectp_core::frame::{FLAG_COMPRESSED, FLAG_FRAGMENT};
     use fectp_core::keys::Keypair;
     use fectp_core::session::{Capabilities, Initiator, Responder, Session};
-    use rand_core::OsRng;
+    use getrandom::SysRng;
+    use rand_core::UnwrapErr;
 
     fn connect() -> (Session, Session) {
         let server_kp = Keypair::from_secret([0xA1; 32]);
@@ -1308,11 +1309,11 @@ mod hostile_fragment {
         let mut wire = [0u8; 4096];
         let mut scratch = [0u8; 4096];
         let n = initiator
-            .write_init(&mut OsRng, b"", &mut wire)
+            .write_init(&mut UnwrapErr(SysRng), b"", &mut wire)
             .expect("init");
         responder.read_init(&wire[..n], &mut scratch).expect("read");
         let (server, n) = responder
-            .write_response(&mut OsRng, b"", &mut wire)
+            .write_response(&mut UnwrapErr(SysRng), b"", &mut wire)
             .expect("response");
         let (client, _) = initiator
             .read_response(&wire[..n], &mut scratch)

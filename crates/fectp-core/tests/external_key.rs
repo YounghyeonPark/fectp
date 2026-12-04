@@ -20,7 +20,8 @@ use core::cell::Cell;
 use fectp_core::keys::{Keypair, PublicKey, StaticKey, DHLEN};
 use fectp_core::session::{Capabilities, Initiator, Responder};
 use fectp_core::Error;
-use rand_core::OsRng;
+use getrandom::SysRng;
+use rand_core::UnwrapErr;
 
 /// A stand-in for a secure element.
 ///
@@ -82,7 +83,7 @@ fn a_handshake_completes_with_both_static_keys_behind_an_element() {
     let mut initiator = Initiator::new(&client, server_public, 1, caps()).expect("initiator");
     let mut msg1 = vec![0u8; fectp_core::session::INITIATOR_OVERHEAD + 32];
     let n = initiator
-        .write_init(&mut OsRng, b"a reading", &mut msg1)
+        .write_init(&mut UnwrapErr(SysRng), b"a reading", &mut msg1)
         .expect("message 1");
 
     let mut responder = Responder::new(&server, caps());
@@ -94,7 +95,7 @@ fn a_handshake_completes_with_both_static_keys_behind_an_element() {
 
     let mut msg2 = vec![0u8; fectp_core::session::RESPONDER_OVERHEAD + 32];
     let (mut server_session, n2) = responder
-        .write_response(&mut OsRng, b"and the reply", &mut msg2)
+        .write_response(&mut UnwrapErr(SysRng), b"and the reply", &mut msg2)
         .expect("message 2");
     let mut reply = vec![0u8; msg2.len()];
     let (mut client_session, reply_len) = initiator
@@ -123,7 +124,7 @@ fn a_locked_element_fails_the_handshake_rather_than_anything_worse() {
 
     let mut initiator = Initiator::new(&client, server_public, 1, caps()).expect("initiator");
     let mut msg1 = vec![0u8; fectp_core::session::INITIATOR_OVERHEAD + 32];
-    let failed = initiator.write_init(&mut OsRng, b"a reading", &mut msg1);
+    let failed = initiator.write_init(&mut UnwrapErr(SysRng), b"a reading", &mut msg1);
 
     assert_eq!(
         failed,
@@ -148,7 +149,7 @@ fn an_initiator_asks_its_element_twice() {
     let mut initiator = Initiator::new(&client, server_public, 1, caps()).expect("initiator");
     let mut msg1 = vec![0u8; fectp_core::session::INITIATOR_OVERHEAD + 8];
     let n = initiator
-        .write_init(&mut OsRng, &[], &mut msg1)
+        .write_init(&mut UnwrapErr(SysRng), &[], &mut msg1)
         .expect("msg1");
 
     let mut responder = Responder::new(&server, caps());
@@ -156,7 +157,7 @@ fn an_initiator_asks_its_element_twice() {
     responder.read_init(&msg1[..n], &mut staging).expect("read");
     let mut msg2 = vec![0u8; fectp_core::session::RESPONDER_OVERHEAD + 8];
     let (_, n2) = responder
-        .write_response(&mut OsRng, &[], &mut msg2)
+        .write_response(&mut UnwrapErr(SysRng), &[], &mut msg2)
         .expect("msg2");
 
     let mut reply = vec![0u8; msg2.len()];

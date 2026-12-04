@@ -12,6 +12,24 @@ which is the long form: this file says what changed, that one says why.
 
 Nothing yet.
 
+## 0.5.0 — 2026-12-04
+
+**A minor release** for the Rust API: every function that takes a random
+number generator now takes a `rand_core` 0.10 one. Nothing on the wire changes;
+0.4.0 and 0.5.0 peers interoperate. The C ABI is unchanged; the Python and npm
+packages are republished at 0.5.0 because the library they carry is built on
+the new dependencies. D91.
+
+- X25519 from `x25519-dalek` 3.0.0 and `curve25519-dalek` 5.1.0, which fix
+  RUSTSEC-2026-0620. FECTP was not affected by it, but no longer needs to
+  ignore it.
+- `rand_core` 0.6 → 0.10 in every public signature. `R: RngCore + CryptoRng`
+  becomes `R: CryptoRng`. Where you passed `rand_core::OsRng`, pass
+  `rand_core::UnwrapErr(getrandom::SysRng)` (`getrandom` 0.4 with the
+  `sys_rng` feature).
+- `fectp-core`'s `std` feature no longer turns on `rand_core/std`; 0.10 has
+  none.
+
 ## 0.4.0 — 2026-12-04
 
 **A minor release**: the MSRV rises, and two things that used to be accepted

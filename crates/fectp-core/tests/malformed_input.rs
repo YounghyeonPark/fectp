@@ -26,8 +26,9 @@ use fectp_core::frame::{Header, HEADER_LEN};
 use fectp_core::keys::Keypair;
 use fectp_core::reliability::{Ack, ACK_BLOCK_LEN};
 use fectp_core::session::{Capabilities, Initiator, Responder};
+use getrandom::SysRng;
 use proptest::prelude::*;
-use rand_core::OsRng;
+use rand_core::UnwrapErr;
 
 // ---------------------------------------------------------------- headers ---
 
@@ -216,13 +217,13 @@ fn connect() -> (fectp_core::Session, fectp_core::Session) {
     let mut scratch = [0u8; 2048];
 
     let n = initiator
-        .write_init(&mut OsRng, b"", &mut wire)
+        .write_init(&mut UnwrapErr(SysRng), b"", &mut wire)
         .expect("init");
     responder
         .read_init(&wire[..n], &mut scratch)
         .expect("read init");
     let (server, n) = responder
-        .write_response(&mut OsRng, b"", &mut wire)
+        .write_response(&mut UnwrapErr(SysRng), b"", &mut wire)
         .expect("response");
     let (client, _) = initiator
         .read_response(&wire[..n], &mut scratch)

@@ -315,6 +315,8 @@ BLAKE2s here, and offers `DecapsulationKey::from_seed` and
 `encapsulate_deterministic`, so randomness can come from the `rand_core` 0.6
 generator FECTP already takes rather than forcing a `rand_core` upgrade on
 every caller. Its own dependency on `rand_core` 0.10 is compiled but unused.
+(0.5.0 moved FECTP to `rand_core` 0.10 as well, for `x25519-dalek` 3 — D91.
+The deterministic entry points stay, for the seed.)
 `libcrux` is the stronger correctness argument and should be reconsidered if
 it reaches a stable release with a declared MSRV and a smaller footprint.
 
@@ -327,7 +329,7 @@ ML-KEM implementations in C exist; neither Rust crate is one.
 
 So ML-KEM is behind a Cargo feature of `fectp-core` that is off by default.
 A `no_std` build without it speaks version 1 — and pre-shared-key mode, which
-already resists a recording (§1.1) — at 24,368 bytes of flash, 460 more than
+already resists a recording (§1.1) — at 24,368 bytes of flash in 0.4.0, 460 more than
 0.3.2 measured on the same compiler: the version every frame and ticket now
 carries. With it the same image is 40,464 bytes, ML-KEM-768 and version 2's
 paths adding 16,060. `fectp` and the C ABI enable it; `crates/footprint`

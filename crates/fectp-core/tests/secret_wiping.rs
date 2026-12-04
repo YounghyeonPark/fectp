@@ -25,7 +25,8 @@ use fectp_core::keys::Keypair;
 use fectp_core::session::{
     Capabilities, Initiator, Responder, ResumptionTicket, INITIATOR_OVERHEAD, RESPONDER_OVERHEAD,
 };
-use rand_core::OsRng;
+use getrandom::SysRng;
+use rand_core::UnwrapErr;
 
 /// The bytes of `value`, then the bytes of the same memory after dropping it.
 ///
@@ -94,9 +95,10 @@ fn a_generated_secret_is_wiped_too() {
     // is the ordinary case: `generate` wipes its own temporary buffer, and the
     // question here is whether the copy it handed to `StaticSecret` is wiped
     // as well.
-    use rand_core::OsRng;
+    use getrandom::SysRng;
+    use rand_core::UnwrapErr;
 
-    let keypair = Keypair::generate(&mut OsRng);
+    let keypair = Keypair::generate(&mut UnwrapErr(SysRng));
     let public = *keypair.public();
     let (before, after) = bytes_around_drop(keypair);
 
@@ -176,7 +178,7 @@ fn a_session_wipes_the_resumption_key_it_holds() {
 
     let mut msg1 = vec![0u8; INITIATOR_OVERHEAD + 16];
     let n = initiator
-        .write_init(&mut OsRng, &[], &mut msg1)
+        .write_init(&mut UnwrapErr(SysRng), &[], &mut msg1)
         .expect("message 1");
     let mut staging = vec![0u8; msg1.len()];
     responder
@@ -184,7 +186,7 @@ fn a_session_wipes_the_resumption_key_it_holds() {
         .expect("read message 1");
     let mut msg2 = vec![0u8; RESPONDER_OVERHEAD + 16];
     let (server, n2) = responder
-        .write_response(&mut OsRng, &[], &mut msg2)
+        .write_response(&mut UnwrapErr(SysRng), &[], &mut msg2)
         .expect("message 2");
     let mut reply = vec![0u8; msg2.len()];
     let (client, _) = initiator

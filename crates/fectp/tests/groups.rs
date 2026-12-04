@@ -17,11 +17,12 @@ use std::time::{Duration, Instant};
 use common::nat::{behind, Kind};
 use fectp::rendezvous::GroupTag;
 use fectp::{Endpoint, Event, Identity, PayloadType, PeerId, Rendezvous};
-use rand_core::{OsRng, RngCore};
+use getrandom::SysRng;
+use rand_core::{Rng, UnwrapErr};
 
 fn secret() -> [u8; 16] {
     let mut secret = [0u8; 16];
-    OsRng.fill_bytes(&mut secret);
+    UnwrapErr(SysRng).fill_bytes(&mut secret);
     secret
 }
 

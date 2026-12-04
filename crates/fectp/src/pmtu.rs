@@ -22,7 +22,8 @@
 use std::time::{Duration, Instant};
 
 use fectp_core::session::PATH_TOKEN_LEN;
-use rand_core::{OsRng, RngCore};
+use getrandom::SysRng;
+use rand_core::{Rng, UnwrapErr};
 
 use crate::udp::BASE_DATAGRAM;
 
@@ -146,7 +147,7 @@ impl Pmtu {
                 .into_iter()
                 .map(|size| {
                     let mut token = [0u8; PATH_TOKEN_LEN];
-                    OsRng.fill_bytes(&mut token);
+                    UnwrapErr(SysRng).fill_bytes(&mut token);
                     Probe {
                         size,
                         token,

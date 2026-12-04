@@ -60,7 +60,8 @@ use fectp_core::session::{
     RESPONDER_OVERHEAD, RESPONDER_PQ_OVERHEAD,
 };
 use fectp_core::PublicKey;
-use rand_core::{OsRng, RngCore};
+use getrandom::SysRng;
+use rand_core::{Rng, UnwrapErr};
 
 use crate::pipeline::{decoded_capacity, deliver, Ingested, Peer, Pending, TicketStore};
 use crate::pmtu::Pmtu;
@@ -1437,7 +1438,7 @@ impl Endpoint {
         zero_rtt: &[u8],
     ) -> Result<PeerId> {
         let addr = crate::resolve(addr)?;
-        let session_id = OsRng.next_u32();
+        let session_id = UnwrapErr(SysRng).next_u32();
         let caps = local_capabilities();
         let pq = self.post_quantum.connects_v2();
         let overhead = match &self.mode {
@@ -1456,7 +1457,7 @@ impl Endpoint {
                 } else {
                     Initiator::new(key.clone(), *peer, session_id, caps)?
                 };
-                let len = initiator.write_init(&mut OsRng, zero_rtt, &mut frame)?;
+                let len = initiator.write_init(&mut UnwrapErr(SysRng), zero_rtt, &mut frame)?;
                 if pq {
                     let mut second = vec![0u8; KEM_KEY_FRAME_LEN];
                     initiator.write_kem_key(&mut second)?;
@@ -1467,7 +1468,7 @@ impl Endpoint {
             Mode::Psk(psk) => {
                 let mut initiator =
                     ResumeInitiator::new(psk.clone(), fectp_core::ANONYMOUS, session_id, caps)?;
-                let len = initiator.write_init(&mut OsRng, zero_rtt, &mut frame)?;
+                let len = initiator.write_init(&mut UnwrapErr(SysRng), zero_rtt, &mut frame)?;
                 (Handshake::Psk(Box::new(initiator)), len)
             }
         };
@@ -2024,7 +2025,7 @@ impl Endpoint {
 
         let mut token = [0u8; PATH_TOKEN_LEN];
         if fresh {
-            OsRng.fill_bytes(&mut token);
+            UnwrapErr(SysRng).fill_bytes(&mut token);
             entry.probe = Some(Probe {
                 addr,
                 token,
@@ -2176,7 +2177,7 @@ impl Endpoint {
         }
 
         let reply = core::mem::take(&mut self.handshake_reply);
-        let written = responder.write_response(&mut OsRng, &reply, &mut self.tx);
+        let written = responder.write_response(&mut UnwrapErr(SysRng), &reply, &mut self.tx);
         self.handshake_reply = reply;
         let (session, sent) = written?;
         send_datagram(&*self.socket, &self.tx[..sent], from)?;
@@ -2265,7 +2266,7 @@ impl Endpoint {
 
         let reply = core::mem::take(&mut self.handshake_reply);
         let written = pending.responder.write_response_with_kem_key(
-            &mut OsRng,
+            &mut UnwrapErr(SysRng),
             &self.rx[..n],
             &reply,
             &mut self.tx,
@@ -2300,7 +2301,7 @@ impl Endpoint {
         let zero_rtt = staging[..len].to_vec();
 
         let reply = core::mem::take(&mut self.handshake_reply);
-        let written = responder.write_response(&mut OsRng, &reply, &mut self.tx);
+        let written = responder.write_response(&mut UnwrapErr(SysRng), &reply, &mut self.tx);
         self.handshake_reply = reply;
         let (session, sent) = written?;
         send_datagram(&*self.socket, &self.tx[..sent], from)?;
@@ -3009,7 +3010,7 @@ impl Endpoint {
             };
             let addr = entry.addr;
             let mut token = [0u8; PATH_TOKEN_LEN];
-            OsRng.fill_bytes(&mut token);
+            UnwrapErr(SysRng).fill_bytes(&mut token);
             let n = entry.peer.challenge(&token, &mut self.ack)?;
             send_datagram(&*self.socket, &self.ack[..n], addr)?;
             if let Some(entry) = self.peers.get_mut(&id) {

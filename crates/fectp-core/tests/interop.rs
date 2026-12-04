@@ -8,7 +8,8 @@
 
 use fectp_core::keys::Keypair;
 use fectp_core::noise::{HandshakeState, ResumeHandshake, RESUME_PAYLOAD_OFFSET};
-use rand_core::OsRng;
+use getrandom::SysRng;
+use rand_core::UnwrapErr;
 use snow::Builder;
 
 const PARAMS: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
@@ -37,7 +38,7 @@ fn our_initiator_talks_to_snow_responder() {
 
     // Message 1, carrying 0-RTT application data.
     let n = ours
-        .write_message_1(&mut OsRng, b"0-RTT request", &mut wire)
+        .write_message_1(&mut UnwrapErr(SysRng), b"0-RTT request", &mut wire)
         .expect("write message 1");
     let len = theirs
         .read_message(&wire[..n], &mut plain)
@@ -109,7 +110,7 @@ fn snow_initiator_talks_to_our_responder() {
     assert_eq!(ours.remote_static(), Some(&initiator_public));
 
     let n = ours
-        .write_message_2(&mut OsRng, b"welcome from fectp", &mut wire)
+        .write_message_2(&mut UnwrapErr(SysRng), b"welcome from fectp", &mut wire)
         .expect("write message 2");
     let len = theirs
         .read_message(&wire[..n], &mut plain)
@@ -146,7 +147,7 @@ fn wrong_responder_key_is_rejected() {
     let mut wire = [0u8; 1024];
     let mut plain = [0u8; 1024];
     let n = ours
-        .write_message_1(&mut OsRng, b"", &mut wire)
+        .write_message_1(&mut UnwrapErr(SysRng), b"", &mut wire)
         .expect("write");
     assert!(
         theirs.read_message(&wire[..n], &mut plain).is_err(),
@@ -173,7 +174,7 @@ fn prologue_mismatch_is_rejected() {
     let mut wire = [0u8; 1024];
     let mut plain = [0u8; 1024];
     let n = ours
-        .write_message_1(&mut OsRng, b"", &mut wire)
+        .write_message_1(&mut UnwrapErr(SysRng), b"", &mut wire)
         .expect("write");
     assert!(theirs.read_message(&wire[..n], &mut plain).is_err());
 }
@@ -186,13 +187,13 @@ const PSK: [u8; 32] = [0x5A; 32];
 /// Stages `payload` where a resumption message expects it and writes message 1.
 fn write_resume_1(hs: &mut ResumeHandshake, payload: &[u8], out: &mut [u8]) -> usize {
     out[RESUME_PAYLOAD_OFFSET..RESUME_PAYLOAD_OFFSET + payload.len()].copy_from_slice(payload);
-    hs.write_message_1(&mut OsRng, payload.len(), out)
+    hs.write_message_1(&mut UnwrapErr(SysRng), payload.len(), out)
         .expect("write resume 1")
 }
 
 fn write_resume_2(hs: &mut ResumeHandshake, payload: &[u8], out: &mut [u8]) -> usize {
     out[RESUME_PAYLOAD_OFFSET..RESUME_PAYLOAD_OFFSET + payload.len()].copy_from_slice(payload);
-    hs.write_message_2(&mut OsRng, payload.len(), out)
+    hs.write_message_2(&mut UnwrapErr(SysRng), payload.len(), out)
         .expect("write resume 2")
 }
 
@@ -309,13 +310,13 @@ fn both_peers_derive_the_same_resumption_key() {
     let mut plain = [0u8; 1024];
 
     let n = initiator
-        .write_message_1(&mut OsRng, b"", &mut wire)
+        .write_message_1(&mut UnwrapErr(SysRng), b"", &mut wire)
         .expect("msg1");
     responder
         .read_message_1(&wire[..n], &mut plain)
         .expect("read msg1");
     let n = responder
-        .write_message_2(&mut OsRng, b"", &mut wire)
+        .write_message_2(&mut UnwrapErr(SysRng), b"", &mut wire)
         .expect("msg2");
     initiator
         .read_message_2(&wire[..n], &mut plain)
@@ -371,7 +372,7 @@ fn our_ikpsk2_initiator_talks_to_snow() {
     let mut wire = [0u8; 1024];
     let mut plain = [0u8; 1024];
     let n = ours
-        .write_message_1(&mut OsRng, b"0-RTT", &mut wire)
+        .write_message_1(&mut UnwrapErr(SysRng), b"0-RTT", &mut wire)
         .expect("write message 1");
     let len = theirs
         .read_message(&wire[..n], &mut plain)
@@ -388,7 +389,7 @@ fn our_ikpsk2_initiator_talks_to_snow() {
         PROLOGUE,
     );
     early
-        .write_message_1(&mut OsRng, b"", &mut [0u8; 256])
+        .write_message_1(&mut UnwrapErr(SysRng), b"", &mut [0u8; 256])
         .expect("write message 1");
     assert!(early.read_message_2(&wire[..n], &mut plain).is_err());
 
@@ -433,14 +434,14 @@ fn snow_ikpsk2_initiator_talks_to_us() {
 
     // Message 2 without the key is refused rather than written wrong.
     assert!(ours
-        .write_message_2(&mut OsRng, b"", &mut [0u8; 256])
+        .write_message_2(&mut UnwrapErr(SysRng), b"", &mut [0u8; 256])
         .is_err());
 
     // That refusal must not have consumed anything: with the key supplied,
     // the same state writes a message 2 snow accepts.
     ours.set_psk(&PSK2).expect("psk");
     let n = ours
-        .write_message_2(&mut OsRng, b"welcome", &mut wire)
+        .write_message_2(&mut UnwrapErr(SysRng), b"welcome", &mut wire)
         .expect("write 2");
     let len = theirs
         .read_message(&wire[..n], &mut plain)
@@ -466,7 +467,7 @@ fn a_different_psk2_key_is_refused() {
     let mut wire = [0u8; 1024];
     let mut plain = [0u8; 1024];
     let n = ours
-        .write_message_1(&mut OsRng, b"", &mut wire)
+        .write_message_1(&mut UnwrapErr(SysRng), b"", &mut wire)
         .expect("write 1");
     theirs
         .read_message(&wire[..n], &mut plain)

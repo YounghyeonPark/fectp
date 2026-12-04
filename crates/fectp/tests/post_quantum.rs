@@ -346,7 +346,7 @@ impl RawClient {
             .set_read_timeout(Some(Duration::from_millis(30)))
             .expect("timeout");
         let mut initiator = Initiator::post_quantum(
-            Keypair::generate(&mut rand_core::OsRng),
+            Keypair::generate(&mut rand_core::UnwrapErr(getrandom::SysRng)),
             *server_public,
             session_id,
             Capabilities::minimal(1200),
@@ -354,7 +354,7 @@ impl RawClient {
         .expect("initiator");
         let mut init = vec![0u8; 1200];
         let n = initiator
-            .write_init(&mut rand_core::OsRng, b"", &mut init)
+            .write_init(&mut rand_core::UnwrapErr(getrandom::SysRng), b"", &mut init)
             .expect("init");
         init.truncate(n);
         let mut kem_key = vec![0u8; KEM_KEY_FRAME_LEN];

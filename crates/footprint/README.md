@@ -18,10 +18,10 @@ cargo build --release --features post-quantum && python size.py   # version 2's 
 
 | | flash |
 |---|---|
-| full protocol | 24,404 bytes |
+| full protocol | 24,392 bytes |
 | baseline | 36 bytes |
-| **FECTP** | **24,368 bytes (23.8 KiB)** |
-| with `post-quantum` | 40,464 bytes; ML-KEM-768 adds 16,060 (15.7 KiB) |
+| **FECTP** | **24,356 bytes (23.8 KiB)** |
+| with `post-quantum` | 40,488 bytes; ML-KEM-768 adds 16,096 (15.7 KiB) |
 
 The estimate was five times too pessimistic.
 
@@ -39,6 +39,10 @@ so version 2's cost in an image without the feature is 460 bytes: the protocol
 version every frame and ticket now carries and checks. A first cut cost 1,122,
 because the `IKpsk2` processing was compiled in and only switched off at run
 time; it is now behind the feature and folds away.
+
+0.5.0 (D91) moved X25519 to `x25519-dalek` 3 and `curve25519-dalek` 5.1, and
+the image came out 12 bytes smaller: 24,356 against 24,368, on the same
+compiler. The `post-quantum` image grew 24, to 40,488.
 
 The `post-quantum` image measures **flash only**. ML-KEM-768 needs 32–63 KB of
 stack for one operation, more than the 32 KiB of RAM this image's part has,

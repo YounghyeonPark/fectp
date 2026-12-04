@@ -7,14 +7,17 @@
 //! round trip it happens across.
 //!
 //! The library is RustCrypto's `ml-kem`, driven through its deterministic
-//! entry points so that randomness comes from the `rand_core` 0.6 generator
-//! every FECTP caller already passes, not from the newer `rand_core` the
-//! library itself is written against. `docs/SPEC-v2.md` section 5 has
-//! the comparison that chose it.
+//! entry points: key generation from the 64-byte seed above, and
+//! encapsulation from 32 bytes drawn here, both from the generator the caller
+//! passed. That was first a bridge between `rand_core` 0.6, which FECTP used,
+//! and the 0.10 `ml-kem` is written against; since 0.5.0 both are 0.10, and
+//! what keeps it deterministic is the seed — it is what lets an initiator
+//! hold 64 bytes rather than 2,400. `docs/SPEC-v2.md` section 5 has the
+//! comparison that chose the library.
 
 use ml_kem::array::Array;
 use ml_kem::{Decapsulate, DecapsulationKey, EncapsulationKey, KeyExport, MlKem768};
-use rand_core::{CryptoRng, RngCore};
+use rand_core::CryptoRng;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{Error, Result};
@@ -55,7 +58,7 @@ pub(crate) struct KemSeed(Zeroizing<[u8; KEM_SEED_LEN]>);
 
 impl KemSeed {
     /// Draws a fresh seed. One per handshake; a retransmission reuses it.
-    pub(crate) fn generate<R: RngCore + CryptoRng>(rng: &mut R) -> Self {
+    pub(crate) fn generate<R: CryptoRng>(rng: &mut R) -> Self {
         let mut seed = Zeroizing::new([0u8; KEM_SEED_LEN]);
         rng.fill_bytes(&mut seed[..]);
         Self(seed)
@@ -102,7 +105,7 @@ impl KemSeed {
 /// `ek` failing FIPS 203's encapsulation-key check is
 /// [`Error::BadHeader`]: the initiator committed to a malformed key, and no
 /// handshake can come of it.
-pub(crate) fn encapsulate<R: RngCore + CryptoRng>(
+pub(crate) fn encapsulate<R: CryptoRng>(
     rng: &mut R,
     ek: &[u8],
     ct_out: &mut [u8],
@@ -128,28 +131,23 @@ mod tests {
 
     struct Counter(u64);
 
-    impl RngCore for Counter {
-        fn next_u32(&mut self) -> u32 {
-            self.next_u64() as u32
+    impl rand_core::TryRng for Counter {
+        type Error = core::convert::Infallible;
+        fn try_next_u32(&mut self) -> core::result::Result<u32, Self::Error> {
+            Ok(self.try_next_u64()? as u32)
         }
-        fn next_u64(&mut self) -> u64 {
+        fn try_next_u64(&mut self) -> core::result::Result<u64, Self::Error> {
             self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
-            self.0
+            Ok(self.0)
         }
-        fn fill_bytes(&mut self, dest: &mut [u8]) {
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> core::result::Result<(), Self::Error> {
             for b in dest {
-                *b = self.next_u64() as u8;
+                *b = self.try_next_u64()? as u8;
             }
-        }
-        fn try_fill_bytes(
-            &mut self,
-            dest: &mut [u8],
-        ) -> core::result::Result<(), rand_core::Error> {
-            self.fill_bytes(dest);
             Ok(())
         }
     }
-    impl CryptoRng for Counter {}
+    impl rand_core::TryCryptoRng for Counter {}
 
     #[test]
     fn both_sides_reach_the_same_key() {

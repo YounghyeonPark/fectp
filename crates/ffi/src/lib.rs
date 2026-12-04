@@ -77,7 +77,8 @@ use std::sync::Arc;
 use fectp_core::frame::{HEADER_LEN, VERSION_2};
 use fectp_core::keys::{Keypair, PublicKey, StaticKey, DHLEN};
 use fectp_core::session::{Capabilities, Initiator, Responder, Session};
-use rand_core::OsRng;
+use getrandom::SysRng;
+use rand_core::UnwrapErr;
 use zeroize::Zeroize;
 
 /// The call succeeded. Calls that report a length return a non-negative one.
@@ -323,7 +324,7 @@ unsafe fn output<'a>(ptr: *mut u8, len: usize) -> Option<&'a mut [u8]> {
 pub extern "C" fn fectp_identity_generate() -> *mut fectp_identity {
     guard_ptr(|| {
         let mut secret = [0u8; DHLEN];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut secret);
+        rand_core::Rng::fill_bytes(&mut UnwrapErr(SysRng), &mut secret);
         let public = *Keypair::from_secret(secret).public();
         let handle = Box::into_raw(Box::new(fectp_identity {
             key: Held::Secret(secret),
@@ -580,7 +581,10 @@ pub unsafe extern "C" fn fectp_initiator_write_init(
         }) else {
             return FECTP_ERR_NULL;
         };
-        match initiator.inner.write_init(&mut OsRng, payload, out) {
+        match initiator
+            .inner
+            .write_init(&mut UnwrapErr(SysRng), payload, out)
+        {
             Ok(n) => length(n),
             Err(e) => code(&e),
         }
@@ -795,7 +799,10 @@ pub unsafe extern "C" fn fectp_responder_write_response(
         }) else {
             return FECTP_ERR_NULL;
         };
-        match owned.inner.write_response(&mut OsRng, payload, out) {
+        match owned
+            .inner
+            .write_response(&mut UnwrapErr(SysRng), payload, out)
+        {
             Ok((established, n)) => {
                 let handle = Box::into_raw(Box::new(fectp_session { inner: established }));
                 // SAFETY: the caller guarantees `session` is writable.
@@ -907,7 +914,7 @@ pub unsafe extern "C" fn fectp_responder_write_response_with_kem_key(
         };
         match owned
             .inner
-            .write_response_with_kem_key(&mut OsRng, kem_key, payload, out)
+            .write_response_with_kem_key(&mut UnwrapErr(SysRng), kem_key, payload, out)
         {
             Ok((established, n)) => {
                 let handle = Box::into_raw(Box::new(fectp_session { inner: established }));

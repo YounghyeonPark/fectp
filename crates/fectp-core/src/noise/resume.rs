@@ -32,7 +32,7 @@
 //! schedule that no conforming implementation agrees with, so the cross
 //! implementation tests cover this pattern too.
 
-use rand_core::{CryptoRng, RngCore};
+use rand_core::CryptoRng;
 
 use super::cipher::{CipherState, TAGLEN};
 use super::symmetric::SymmetricState;
@@ -106,7 +106,7 @@ impl ResumeHandshake {
     /// The payload is encrypted under a key derived from the resumption key
     /// alone, so it has the same caveats as 0-RTT data in a full handshake: no
     /// forward secrecy, and replayable by anyone who captures the frame.
-    pub fn write_message_1<R: RngCore + CryptoRng>(
+    pub fn write_message_1<R: CryptoRng>(
         &mut self,
         rng: &mut R,
         payload_len: usize,
@@ -163,7 +163,7 @@ impl ResumeHandshake {
     }
 
     /// Writes message 2, carrying `payload`.
-    pub fn write_message_2<R: RngCore + CryptoRng>(
+    pub fn write_message_2<R: CryptoRng>(
         &mut self,
         rng: &mut R,
         payload_len: usize,

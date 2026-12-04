@@ -4881,3 +4881,44 @@ ticket has to keep its version.
 computer *at handshake time* can impersonate a peer whose static key it has
 solved. Post-quantum identities would mean 1,184-byte static keys and a
 different key-distribution story; the gaps table keeps that row.
+
+## D91 — X25519 from `x25519-dalek` 3, and `rand_core` 0.10 throughout
+
+**Problem**: RUSTSEC-2026-0620 is against `curve25519-dalek` 4, which
+`x25519-dalek` 2 pulled in: its AVX-512 backend computes some Edwards and
+Ristretto scalar multiplications wrongly. FECTP was not exposed — 4.1.3
+selects that backend only on nightly with AVX-512 present at run time, and the
+advisory itself says x-only multiplication, which is all X25519 is, is
+unaffected — so 0.4.0 shipped with the advisory ignored in `audit.yml` and a
+note to remove the line. An ignored advisory is a standing exception that
+whoever reads the workflow next has to re-derive, and the fix existed.
+
+**Decision**: `x25519-dalek` 3.0.0, which brings `curve25519-dalek` 5.1.0, and
+with it `rand_core` 0.10 for every generator FECTP takes. The ignore is gone.
+
+- **Every signature that takes a generator changes.** `x25519-dalek` 3 is
+  written against `rand_core` 0.10, where `RngCore` became `Rng` and
+  `CryptoRng` is now the whole bound. Bridging — keeping 0.6 in the public
+  API and adapting inside — would have meant FECTP's callers carry a
+  `rand_core` nothing else they use is on. So `fectp-core`'s `write_init`,
+  `write_response`, `Keypair::generate` and the rest take `R: CryptoRng` from
+  0.10, and this is 0.5.0.
+- **`OsRng` is gone from `rand_core`.** Its replacement is `getrandom` 0.4's
+  `SysRng`, which can fail and so is a `TryRng`; `UnwrapErr(SysRng)` is the
+  infallible generator, and panics where 0.6's `OsRng` panicked. `fectp` and
+  the C ABI use it at every site `OsRng` was.
+- **One `rand_core` now.** `ml-kem` was already on 0.10, so 0.4.0 compiled two;
+  `kem.rs` drew its randomness from the 0.6 generator the caller passed and
+  fed `ml-kem`'s deterministic entry points. Those entry points stay, for the
+  64-byte seed they let an initiator hold instead of a 2,400-byte key.
+- **Wiping is unchanged and now declared.** `StaticSecret` still zeroes on
+  drop under the `zeroize` feature, which `secret_wiping.rs` shows rather than
+  assumes; version 3 also implements `ZeroizeOnDrop`, which 2.0.1 did not
+  (D67).
+
+**What it costs.** Nothing on the wire: no frame, vector or ticket changes,
+and 0.4.0 and 0.5.0 peers interoperate. The firmware image is 12 bytes smaller
+(24,356) and the `post-quantum` one 24 larger (40,488). MSRV stays 1.87; the
+new crates need 1.85. The C ABI does not change; the Python and npm packages
+are republished at 0.5.0 all the same, because the library inside them is
+built on the new dependencies and they follow the workspace version.

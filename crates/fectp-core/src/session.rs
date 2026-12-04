@@ -1,6 +1,6 @@
 //! Capability negotiation, the handshake driver, and the established session.
 
-use rand_core::{CryptoRng, RngCore};
+use rand_core::CryptoRng;
 
 use zeroize::Zeroize;
 
@@ -1014,7 +1014,7 @@ impl<S: StaticKey> Initiator<S> {
     /// by X25519 alone and a recording of it is not safe from a quantum
     /// computer. Data that must be should wait for the session, or go as
     /// 0-RTT data in a resumption from a version-2 ticket.
-    pub fn write_init<R: RngCore + CryptoRng>(
+    pub fn write_init<R: CryptoRng>(
         &mut self,
         rng: &mut R,
         app_payload: &[u8],
@@ -1289,7 +1289,7 @@ impl<S: StaticKey> Responder<S> {
     /// Version 1 only. A version-2 handshake has nothing to answer until its
     /// `KemKey` arrives, and this refuses it with [`Error::HandshakeState`];
     /// `write_response_with_kem_key` is the version-2 call.
-    pub fn write_response<R: RngCore + CryptoRng>(
+    pub fn write_response<R: CryptoRng>(
         self,
         rng: &mut R,
         app_payload: &[u8],
@@ -1314,7 +1314,7 @@ impl<S: StaticKey> Responder<S> {
     /// whole frame has to fit in one datagram, which leaves room for about 42
     /// bytes of application data at the usual 1,200-byte limit.
     #[cfg(feature = "post-quantum")]
-    pub fn write_response_with_kem_key<R: RngCore + CryptoRng>(
+    pub fn write_response_with_kem_key<R: CryptoRng>(
         self,
         rng: &mut R,
         kem_key_frame: &[u8],
@@ -1333,7 +1333,7 @@ impl<S: StaticKey> Responder<S> {
 
     /// Writes message 2 in either version. `kem` fills the ciphertext and
     /// supplies the `psk` in version 2, and is not called in version 1.
-    fn finish<R: RngCore + CryptoRng>(
+    fn finish<R: CryptoRng>(
         self,
         rng: &mut R,
         app_payload: &[u8],
@@ -1536,7 +1536,7 @@ impl ResumeInitiator {
     }
 
     /// Writes the resumption request, carrying `app_payload` as 0-RTT data.
-    pub fn write_init<R: RngCore + CryptoRng>(
+    pub fn write_init<R: CryptoRng>(
         &mut self,
         rng: &mut R,
         app_payload: &[u8],
@@ -1690,7 +1690,7 @@ impl ResumeResponder {
     }
 
     /// Writes the response and produces the resumed session.
-    pub fn write_response<R: RngCore + CryptoRng>(
+    pub fn write_response<R: CryptoRng>(
         self,
         rng: &mut R,
         app_payload: &[u8],
@@ -1753,7 +1753,8 @@ mod hostile_peer {
 
     use super::*;
     use crate::keys::Keypair;
-    use rand_core::OsRng;
+    use getrandom::SysRng;
+    use rand_core::UnwrapErr;
 
     const SERVER_SECRET: [u8; 32] = [0xA1; 32];
     const CLIENT_SECRET: [u8; 32] = [0xB2; 32];
@@ -2115,13 +2116,13 @@ mod hostile_peer {
         let mut wire = [0u8; 4096];
         let mut scratch = [0u8; 4096];
         let n = initiator
-            .write_init(&mut OsRng, b"", &mut wire)
+            .write_init(&mut UnwrapErr(SysRng), b"", &mut wire)
             .expect("init");
         responder
             .read_init(&wire[..n], &mut scratch)
             .expect("read init");
         let (server, n) = responder
-            .write_response(&mut OsRng, b"", &mut wire)
+            .write_response(&mut UnwrapErr(SysRng), b"", &mut wire)
             .expect("response");
         let (client, _) = initiator
             .read_response(&wire[..n], &mut scratch)

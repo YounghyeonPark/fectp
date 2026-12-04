@@ -23,8 +23,9 @@ use fectp_core::fragment::Fragment;
 use fectp_core::frame::{FLAG_FRAGMENT, FLAG_PADDED, FLAG_RELIABLE, HEADER_LEN};
 use fectp_core::keys::Keypair;
 use fectp_core::session::{Capabilities, Initiator, Responder, PAD_BLOCK};
+use getrandom::SysRng;
 use proptest::prelude::*;
-use rand_core::OsRng;
+use rand_core::UnwrapErr;
 
 const SERVER_SECRET: [u8; 32] = [0xA1; 32];
 const CLIENT_SECRET: [u8; 32] = [0xB2; 32];
@@ -47,13 +48,13 @@ fn connect() -> (fectp_core::Session, fectp_core::Session) {
     let mut wire = [0u8; 4096];
     let mut scratch = [0u8; 4096];
     let n = initiator
-        .write_init(&mut OsRng, b"", &mut wire)
+        .write_init(&mut UnwrapErr(SysRng), b"", &mut wire)
         .expect("init");
     responder
         .read_init(&wire[..n], &mut scratch)
         .expect("read init");
     let (server, n) = responder
-        .write_response(&mut OsRng, b"", &mut wire)
+        .write_response(&mut UnwrapErr(SysRng), b"", &mut wire)
         .expect("response");
     let (client, _) = initiator
         .read_response(&wire[..n], &mut scratch)

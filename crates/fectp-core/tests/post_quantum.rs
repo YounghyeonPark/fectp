@@ -15,7 +15,8 @@ use fectp_core::{
     Capabilities, Error, Initiator, Keypair, Responder, ResumeInitiator, ResumeResponder,
     ResumptionTicket, Session,
 };
-use rand_core::OsRng;
+use getrandom::SysRng;
+use rand_core::UnwrapErr;
 
 const SESSION_ID: u32 = 0x0BAD_F00D;
 const DATAGRAM: usize = 1200;
@@ -43,7 +44,7 @@ fn first_flight(zero_rtt: &[u8]) -> (Initiator, FirstFlight) {
         Initiator::post_quantum(client, *server.public(), SESSION_ID, caps()).expect("initiator");
     let mut init = vec![0u8; DATAGRAM];
     let n = initiator
-        .write_init(&mut OsRng, zero_rtt, &mut init)
+        .write_init(&mut UnwrapErr(SysRng), zero_rtt, &mut init)
         .expect("write init");
     init.truncate(n);
     let mut kem_key = vec![0u8; DATAGRAM];
@@ -71,7 +72,12 @@ fn connect(zero_rtt: &[u8], reply: &[u8]) -> (Session, Session, Vec<u8>) {
 
     let mut response = vec![0u8; DATAGRAM];
     let (server, n) = responder
-        .write_response_with_kem_key(&mut OsRng, &flight.kem_key, reply, &mut response)
+        .write_response_with_kem_key(
+            &mut UnwrapErr(SysRng),
+            &flight.kem_key,
+            reply,
+            &mut response,
+        )
         .expect("write response");
     response.truncate(n);
 
@@ -115,7 +121,12 @@ fn everything_fits_one_datagram_at_the_limits_and_no_further() {
     let mut out = vec![0u8; DATAGRAM];
     assert_eq!(
         responder
-            .write_response_with_kem_key(&mut OsRng, &flight.kem_key, &[0; 43], &mut out)
+            .write_response_with_kem_key(
+                &mut UnwrapErr(SysRng),
+                &flight.kem_key,
+                &[0; 43],
+                &mut out
+            )
             .err(),
         Some(Error::BufferTooSmall)
     );
@@ -178,7 +189,7 @@ fn only_the_committed_kem_key_is_accepted() {
     assert!(responder.accepts_kem_key(&flight.kem_key));
     let mut out = vec![0u8; DATAGRAM];
     assert!(responder
-        .write_response_with_kem_key(&mut OsRng, &flight.kem_key, b"", &mut out)
+        .write_response_with_kem_key(&mut UnwrapErr(SysRng), &flight.kem_key, b"", &mut out)
         .is_ok());
 }
 
@@ -190,7 +201,7 @@ fn a_refused_kem_key_ends_the_handshake_rather_than_answering_it() {
     let mut out = vec![0u8; DATAGRAM];
     assert_eq!(
         responder
-            .write_response_with_kem_key(&mut OsRng, &other.kem_key, b"", &mut out)
+            .write_response_with_kem_key(&mut UnwrapErr(SysRng), &other.kem_key, b"", &mut out)
             .err(),
         Some(Error::HandshakeState)
     );
@@ -203,7 +214,9 @@ fn a_version_2_handshake_cannot_be_answered_as_version_1() {
     assert_eq!(responder.version(), VERSION_2);
     let mut out = vec![0u8; DATAGRAM];
     assert_eq!(
-        responder.write_response(&mut OsRng, b"", &mut out).err(),
+        responder
+            .write_response(&mut UnwrapErr(SysRng), b"", &mut out)
+            .err(),
         Some(Error::HandshakeState)
     );
 }
@@ -233,7 +246,7 @@ fn an_altered_ciphertext_is_refused_by_the_initiator() {
     let (responder, _) = responder_after(&flight.init);
     let mut response = vec![0u8; DATAGRAM];
     let (_, n) = responder
-        .write_response_with_kem_key(&mut OsRng, &flight.kem_key, b"", &mut response)
+        .write_response_with_kem_key(&mut UnwrapErr(SysRng), &flight.kem_key, b"", &mut response)
         .expect("response");
     response.truncate(n);
     response[HEADER_LEN + KEM_CT_LEN / 2] ^= 0x80;
@@ -250,7 +263,7 @@ fn a_version_1_response_does_not_finish_a_version_2_handshake() {
     let (responder, _) = responder_after(&flight.init);
     let mut response = vec![0u8; DATAGRAM];
     let (_, n) = responder
-        .write_response_with_kem_key(&mut OsRng, &flight.kem_key, b"", &mut response)
+        .write_response_with_kem_key(&mut UnwrapErr(SysRng), &flight.kem_key, b"", &mut response)
         .expect("response");
     response.truncate(n);
     response[0] = (VERSION << 4) | (response[0] & 0x0f);
@@ -328,7 +341,7 @@ fn resume(ticket: ResumptionTicket, held: &ResumptionTicket) -> Result<(Session,
     let (client, server) = keys();
     let mut initiator = ResumeInitiator::new(ticket, *server.public(), SESSION_ID, caps())?;
     let mut init = vec![0u8; DATAGRAM];
-    let n = initiator.write_init(&mut OsRng, b"", &mut init)?;
+    let n = initiator.write_init(&mut UnwrapErr(SysRng), b"", &mut init)?;
     assert_eq!(
         Header::decode(&init[..n])?.frame_type,
         FrameType::ResumeInit
@@ -338,7 +351,8 @@ fn resume(ticket: ResumptionTicket, held: &ResumptionTicket) -> Result<(Session,
     let mut plain = vec![0u8; DATAGRAM];
     responder.read_init(held, &init[..n], &mut plain)?;
     let mut response = vec![0u8; DATAGRAM];
-    let (server_session, m) = responder.write_response(&mut OsRng, b"", &mut response)?;
+    let (server_session, m) =
+        responder.write_response(&mut UnwrapErr(SysRng), b"", &mut response)?;
     let (client_session, _) = initiator.read_response(&response[..m], &mut plain)?;
     Ok((client_session, server_session))
 }

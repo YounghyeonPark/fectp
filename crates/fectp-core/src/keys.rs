@@ -1,6 +1,6 @@
 //! X25519 key material.
 
-use rand_core::{CryptoRng, RngCore};
+use rand_core::CryptoRng;
 use x25519_dalek::{PublicKey as DalekPublic, StaticSecret};
 use zeroize::Zeroize;
 
@@ -64,7 +64,7 @@ impl Keypair {
     ///
     /// `rng` must be a cryptographically secure generator. On MCU targets this
     /// is typically a hardware TRNG peripheral.
-    pub fn generate<R: RngCore + CryptoRng>(rng: &mut R) -> Self {
+    pub fn generate<R: CryptoRng>(rng: &mut R) -> Self {
         let mut bytes = [0u8; DHLEN];
         rng.fill_bytes(&mut bytes);
         let kp = Self::from_secret(bytes);

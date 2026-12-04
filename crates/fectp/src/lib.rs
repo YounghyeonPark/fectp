@@ -117,7 +117,8 @@ use fectp_core::session::{
 };
 use fectp_core::{Keypair, PublicKey, Transport};
 // `StaticKey` and `DHLEN` arrive through the `pub use` below.
-use rand_core::{OsRng, RngCore};
+use getrandom::SysRng;
+use rand_core::{Rng, UnwrapErr};
 use zeroize::Zeroize;
 
 pub use compress::PayloadType;
@@ -433,7 +434,7 @@ impl Identity {
     /// Generates a new identity from the operating system's RNG.
     pub fn generate() -> Self {
         let mut secret = [0u8; 32];
-        OsRng.fill_bytes(&mut secret);
+        UnwrapErr(SysRng).fill_bytes(&mut secret);
         Self::from_secret(secret)
     }
 
@@ -698,7 +699,7 @@ impl Core {
     /// the mapping in both directions rather than only this one.
     fn send_keepalive(&mut self) -> Result<()> {
         let mut token = [0u8; PATH_TOKEN_LEN];
-        OsRng.fill_bytes(&mut token);
+        UnwrapErr(SysRng).fill_bytes(&mut token);
         let n = self.peer.challenge(&token, &mut self.tx)?;
         self.transmit(n)
     }
@@ -924,11 +925,11 @@ impl Core {
         let mut initiator = ResumeInitiator::new(
             ticket.clone(),
             *peer_public,
-            OsRng.next_u32(),
+            UnwrapErr(SysRng).next_u32(),
             local_capabilities(),
         )?;
 
-        let n = initiator.write_init(&mut OsRng, zero_rtt, &mut tx)?;
+        let n = initiator.write_init(&mut UnwrapErr(SysRng), zero_rtt, &mut tx)?;
         let n = exchange_handshake(&mut transport, &[&tx[..n]], &mut rx)?;
         let (session, len) = initiator.read_response(&rx[..n], &mut scratch)?;
         let reply = scratch[..len].to_vec();
@@ -983,10 +984,10 @@ impl Core {
         let mut initiator = ResumeInitiator::new(
             ticket,
             fectp_core::ANONYMOUS,
-            OsRng.next_u32(),
+            UnwrapErr(SysRng).next_u32(),
             local_capabilities(),
         )?;
-        let n = initiator.write_init(&mut OsRng, zero_rtt, &mut tx)?;
+        let n = initiator.write_init(&mut UnwrapErr(SysRng), zero_rtt, &mut tx)?;
         let n = exchange_handshake(&mut transport, &[&tx[..n]], &mut rx)?;
         let (session, len) = initiator.read_response(&rx[..n], &mut scratch)?;
         let reply = scratch[..len].to_vec();
@@ -1029,14 +1030,14 @@ impl Core {
         let mut rx = vec![0u8; size];
         let mut scratch = vec![0u8; size];
 
-        let session_id = OsRng.next_u32();
+        let session_id = UnwrapErr(SysRng).next_u32();
         let mut initiator = if post_quantum {
             Initiator::post_quantum(key, *peer_public, session_id, local_capabilities())?
         } else {
             Initiator::new(key, *peer_public, session_id, local_capabilities())?
         };
 
-        let n = initiator.write_init(&mut OsRng, zero_rtt, &mut tx)?;
+        let n = initiator.write_init(&mut UnwrapErr(SysRng), zero_rtt, &mut tx)?;
         let mut kem_key = [0u8; KEM_KEY_FRAME_LEN];
         let n = if post_quantum {
             initiator.write_kem_key(&mut kem_key)?;

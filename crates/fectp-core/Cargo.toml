@@ -29,7 +29,7 @@ ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize"], 
 [features]
 default = []
 # Enables std-only conveniences (error impl, Vec-based helpers).
-std = ["chacha20poly1305/std", "rand_core/std"]
+std = ["chacha20poly1305/std"]
 # Version 2: the full handshake also runs ML-KEM-768, so a recorded session
 # stays closed to a future quantum computer. Off by default; see above.
 post-quantum = ["dep:ml-kem"]
@@ -37,4 +37,4 @@ post-quantum = ["dep:ml-kem"]
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
 snow = "0.9"
-rand_core = { version = "0.6", features = ["getrandom"] }
+getrandom = { workspace = true }

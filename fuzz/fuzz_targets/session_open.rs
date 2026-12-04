@@ -19,7 +19,8 @@ use fectp_core::keys::Keypair;
 use fectp_core::session::{
     Capabilities, Initiator, Responder, INITIATOR_OVERHEAD, RESPONDER_OVERHEAD,
 };
-use rand_core::OsRng;
+use getrandom::rand_core::UnwrapErr;
+use getrandom::SysRng;
 
 /// A settled pair, built once per input.
 ///
@@ -42,12 +43,16 @@ fn pair() -> Option<(fectp_core::Session, fectp_core::Session)> {
     let mut responder = Responder::new(server_key, Capabilities::minimal(1200));
 
     let mut msg1 = vec![0u8; INITIATOR_OVERHEAD + 64];
-    let n = initiator.write_init(&mut OsRng, &[], &mut msg1).ok()?;
+    let n = initiator
+        .write_init(&mut UnwrapErr(SysRng), &[], &mut msg1)
+        .ok()?;
     let mut staging = vec![0u8; msg1.len()];
     responder.read_init(&msg1[..n], &mut staging).ok()?;
 
     let mut msg2 = vec![0u8; RESPONDER_OVERHEAD + 64];
-    let (server, n2) = responder.write_response(&mut OsRng, &[], &mut msg2).ok()?;
+    let (server, n2) = responder
+        .write_response(&mut UnwrapErr(SysRng), &[], &mut msg2)
+        .ok()?;
     let mut reply = vec![0u8; msg2.len()];
     let (client, _) = initiator.read_response(&msg2[..n2], &mut reply).ok()?;
     Some((client, server))

@@ -20,7 +20,8 @@ use common::Echo;
 use fectp::{Connection, Endpoint, Event, Identity, PayloadType};
 use fectp_core::keys::Keypair;
 use fectp_core::session::{Capabilities, Initiator};
-use rand_core::OsRng;
+use getrandom::SysRng;
+use rand_core::UnwrapErr;
 
 /// One attacker, ordinary hardware, sixty seconds of nothing but handshakes.
 #[test]
@@ -539,14 +540,14 @@ fn new_handshakes_are_rate_limited() {
                     // `Clone`, and the keygen is a fraction of what the server
                     // spends answering one of these anyway.
                     let Ok(mut initiator) = Initiator::new(
-                        Keypair::generate(&mut OsRng),
+                        Keypair::generate(&mut UnwrapErr(SysRng)),
                         public,
                         session,
                         Capabilities::minimal(1200),
                     ) else {
                         continue;
                     };
-                    let Ok(n) = initiator.write_init(&mut OsRng, b"", &mut wire) else {
+                    let Ok(n) = initiator.write_init(&mut UnwrapErr(SysRng), b"", &mut wire) else {
                         continue;
                     };
                     if sock.send(&wire[..n]).is_ok() {

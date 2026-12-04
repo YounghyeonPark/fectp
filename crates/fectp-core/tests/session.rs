@@ -9,7 +9,8 @@ use fectp_core::keys::Keypair;
 use fectp_core::session::{
     Capabilities, Initiator, Responder, CAP_RELIABLE, CAP_ZSTD, DATA_OVERHEAD, PAD_BLOCK,
 };
-use rand_core::OsRng;
+use getrandom::SysRng;
+use rand_core::UnwrapErr;
 
 const SERVER_SECRET: [u8; 32] = [0xA1; 32];
 const CLIENT_SECRET: [u8; 32] = [0xB2; 32];
@@ -50,7 +51,7 @@ fn connect(
     let mut scratch = [0u8; 2048];
 
     let n = initiator
-        .write_init(&mut OsRng, zero_rtt, &mut wire)
+        .write_init(&mut UnwrapErr(SysRng), zero_rtt, &mut wire)
         .expect("write init");
     let len = responder
         .read_init(&wire[..n], &mut scratch)
@@ -64,7 +65,7 @@ fn connect(
     );
 
     let (server_session, n) = responder
-        .write_response(&mut OsRng, b"", &mut wire)
+        .write_response(&mut UnwrapErr(SysRng), b"", &mut wire)
         .expect("write response");
     let (client_session, len) = initiator
         .read_response(&wire[..n], &mut scratch)

@@ -27,7 +27,7 @@
 //! it enters at the end of message 2 and is supplied with
 //! [`HandshakeState::set_psk`] rather than at construction.
 
-use rand_core::{CryptoRng, RngCore};
+use rand_core::CryptoRng;
 
 use zeroize::Zeroizing;
 
@@ -224,7 +224,7 @@ impl<S: StaticKey> HandshakeState<S> {
     /// forward secrecy and no replay protection: it is protected only by the
     /// responder's static key. Callers should treat it as suitable for a
     /// request that is safe to replay.
-    pub fn write_message_1<R: RngCore + CryptoRng>(
+    pub fn write_message_1<R: CryptoRng>(
         &mut self,
         rng: &mut R,
         payload: &[u8],
@@ -247,7 +247,7 @@ impl<S: StaticKey> HandshakeState<S> {
     /// copy that [`write_message_1`](Self::write_message_1) performs, which
     /// matters when the payload is assembled from several pieces and no
     /// allocator is available.
-    pub fn write_message_1_in_place<R: RngCore + CryptoRng>(
+    pub fn write_message_1_in_place<R: CryptoRng>(
         &mut self,
         rng: &mut R,
         payload_len: usize,
@@ -340,7 +340,7 @@ impl<S: StaticKey> HandshakeState<S> {
     /// Writes message 2 into `out`, carrying `payload`.
     ///
     /// `out` must be at least `MSG2_OVERHEAD + payload.len()` bytes.
-    pub fn write_message_2<R: RngCore + CryptoRng>(
+    pub fn write_message_2<R: CryptoRng>(
         &mut self,
         rng: &mut R,
         payload: &[u8],
@@ -360,7 +360,7 @@ impl<S: StaticKey> HandshakeState<S> {
     ///
     /// The caller must have placed `payload_len` bytes at
     /// `out[MSG2_PAYLOAD_OFFSET..][..payload_len]`.
-    pub fn write_message_2_in_place<R: RngCore + CryptoRng>(
+    pub fn write_message_2_in_place<R: CryptoRng>(
         &mut self,
         rng: &mut R,
         payload_len: usize,

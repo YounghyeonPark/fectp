@@ -23,7 +23,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use fectp_core::PublicKey;
-use rand_core::{OsRng, RngCore};
+use getrandom::SysRng;
+use rand_core::{Rng, UnwrapErr};
 
 use crate::{Endpoint, Event, Identity, PayloadType, PeerId, Result};
 
@@ -929,7 +930,7 @@ impl Allocation {
             let socket = UdpSocket::bind(SocketAddr::new(bound, 0))?;
             let local = socket.local_addr()?;
             let mut token = [0u8; SECRET_LEN];
-            OsRng.fill_bytes(&mut token);
+            UnwrapErr(SysRng).fill_bytes(&mut token);
             Ok(Arc::new(Port {
                 socket,
                 bound: local,
@@ -938,7 +939,7 @@ impl Allocation {
                 party: Mutex::new(None),
                 secret: {
                     let mut secret = [0u8; SECRET_LEN];
-                    OsRng.fill_bytes(&mut secret);
+                    UnwrapErr(SysRng).fill_bytes(&mut secret);
                     secret
                 },
                 opened: Instant::now(),
@@ -1320,7 +1321,7 @@ pub(crate) struct Link {
 pub(crate) fn hello() -> Vec<u8> {
     let mut hello = vec![NOT_A_FRAME, HELLO];
     let mut pad = [0u8; SECRET_LEN];
-    OsRng.fill_bytes(&mut pad);
+    UnwrapErr(SysRng).fill_bytes(&mut pad);
     hello.extend_from_slice(&pad);
     hello
 }

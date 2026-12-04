@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 use fectp::{Connection, Endpoint, Event, Identity, PayloadType};
 use fectp_core::keys::Keypair;
 use fectp_core::session::{Capabilities, Initiator, Session, REKEY_INTERVAL};
-use rand_core::OsRng;
+use getrandom::SysRng;
+use rand_core::UnwrapErr;
 
 /// Sessions made to share one identifier. Well under the default `MAX_PEERS`.
 const COLLIDING: usize = 400;
@@ -93,11 +94,18 @@ fn open_with_id(
         .ok()?;
 
     let caps = Capabilities::minimal(1200);
-    let mut initiator =
-        Initiator::new(Keypair::generate(&mut OsRng), *server_public, id, caps).ok()?;
+    let mut initiator = Initiator::new(
+        Keypair::generate(&mut UnwrapErr(SysRng)),
+        *server_public,
+        id,
+        caps,
+    )
+    .ok()?;
 
     let mut wire = vec![0u8; 2048];
-    let n = initiator.write_init(&mut OsRng, b"", &mut wire).ok()?;
+    let n = initiator
+        .write_init(&mut UnwrapErr(SysRng), b"", &mut wire)
+        .ok()?;
 
     // Send it again if the answer does not come, as `Connection::connect`
     // does. One datagram each way over loopback is not a certainty, and a

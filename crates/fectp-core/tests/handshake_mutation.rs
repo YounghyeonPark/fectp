@@ -38,7 +38,8 @@ use fectp_core::session::{
     Capabilities, Initiator, Responder, ResumeInitiator, ResumeResponder, INITIATOR_OVERHEAD,
     RESPONDER_OVERHEAD,
 };
-use rand_core::OsRng;
+use getrandom::SysRng;
+use rand_core::UnwrapErr;
 
 /// Fixed secrets, so a shrunk counterexample is reproducible from its seed.
 const INITIATOR_SECRET: [u8; 32] = [0x11; 32];
@@ -61,7 +62,7 @@ fn opening_frame() -> Vec<u8> {
     .expect("initiator");
     let mut frame = vec![0u8; INITIATOR_OVERHEAD + ZERO_RTT.len()];
     let n = initiator
-        .write_init(&mut OsRng, ZERO_RTT, &mut frame)
+        .write_init(&mut UnwrapErr(SysRng), ZERO_RTT, &mut frame)
         .expect("message 1");
     frame.truncate(n);
     frame
@@ -78,7 +79,7 @@ fn reply_frame() -> (Initiator, Vec<u8>) {
     .expect("initiator");
     let mut msg1 = vec![0u8; INITIATOR_OVERHEAD + ZERO_RTT.len()];
     let n = initiator
-        .write_init(&mut OsRng, ZERO_RTT, &mut msg1)
+        .write_init(&mut UnwrapErr(SysRng), ZERO_RTT, &mut msg1)
         .expect("message 1");
 
     let mut responder = Responder::new(Keypair::from_secret(RESPONDER_SECRET), caps());
@@ -89,7 +90,7 @@ fn reply_frame() -> (Initiator, Vec<u8>) {
 
     let mut msg2 = vec![0u8; RESPONDER_OVERHEAD + 32];
     let (_, n2) = responder
-        .write_response(&mut OsRng, b"and the reply", &mut msg2)
+        .write_response(&mut UnwrapErr(SysRng), b"and the reply", &mut msg2)
         .expect("message 2");
     msg2.truncate(n2);
     (initiator, msg2)
@@ -231,7 +232,7 @@ proptest! {
                 .expect("resume initiator");
         let mut frame = vec![0u8; ResumeInitiator::OVERHEAD + ZERO_RTT.len()];
         let n = initiator
-            .write_init(&mut OsRng, ZERO_RTT, &mut frame)
+            .write_init(&mut UnwrapErr(SysRng), ZERO_RTT, &mut frame)
             .expect("resumption request");
         frame.truncate(n);
 

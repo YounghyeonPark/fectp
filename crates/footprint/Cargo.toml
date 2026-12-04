@@ -23,7 +23,7 @@ post-quantum = ["fectp-core/post-quantum"]
 
 [dependencies]
 fectp-core = { path = "../fectp-core" }
-rand_core = { version = "0.6", default-features = false }
+rand_core = { version = "0.10", default-features = false }
 
 [profile.release]
 opt-level = "z"

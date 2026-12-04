@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use fectp_core::frame::HEADER_LEN;
 use fectp_core::keys::Keypair;
 use fectp_core::session::{Capabilities, Initiator, Responder, INITIATOR_PQ_OVERHEAD};
-use rand_core::{CryptoRng, Error as RngError, RngCore};
+use rand_core::{TryCryptoRng, TryRng};
 
 const INITIATOR_SECRET: [u8; 32] = [0x11; 32];
 const RESPONDER_SECRET: [u8; 32] = [0x22; 32];
@@ -70,32 +70,31 @@ impl Recorded {
     }
 }
 
-impl RngCore for Recorded {
-    fn next_u32(&mut self) -> u32 {
+impl TryRng for Recorded {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
         let mut b = [0u8; 4];
-        self.fill_bytes(&mut b);
-        u32::from_le_bytes(b)
+        self.try_fill_bytes(&mut b)?;
+        Ok(u32::from_le_bytes(b))
     }
-    fn next_u64(&mut self) -> u64 {
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
         let mut b = [0u8; 8];
-        self.fill_bytes(&mut b);
-        u64::from_le_bytes(b)
+        self.try_fill_bytes(&mut b)?;
+        Ok(u64::from_le_bytes(b))
     }
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
         assert!(
             self.at + dest.len() <= self.bytes.len(),
             "the handshake drew more randomness than the vector records"
         );
         dest.copy_from_slice(&self.bytes[self.at..self.at + dest.len()]);
         self.at += dest.len();
-    }
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
-        self.fill_bytes(dest);
         Ok(())
     }
 }
 
-impl CryptoRng for Recorded {}
+impl TryCryptoRng for Recorded {}
 
 /// The whole handshake from recorded randomness, and the frames it makes.
 struct Run {

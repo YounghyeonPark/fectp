@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 use fectp::{Connection, Endpoint, Event, Identity, PayloadType, PeerId};
 use fectp_core::keys::Keypair;
 use fectp_core::session::{Capabilities, Initiator};
-use rand_core::OsRng;
+use getrandom::SysRng;
+use rand_core::UnwrapErr;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -345,7 +346,7 @@ fn a_session_that_never_spoke_is_not_sent_keepalives() {
         .expect("timeout");
 
     let mut initiator = Initiator::new(
-        Keypair::generate(&mut OsRng),
+        Keypair::generate(&mut UnwrapErr(SysRng)),
         server.public,
         0x51_1E_17_00,
         Capabilities::minimal(1200),
@@ -353,7 +354,7 @@ fn a_session_that_never_spoke_is_not_sent_keepalives() {
     .expect("initiator");
     let mut wire = vec![0u8; 2048];
     let n = initiator
-        .write_init(&mut OsRng, b"", &mut wire)
+        .write_init(&mut UnwrapErr(SysRng), b"", &mut wire)
         .expect("init");
     sock.send(&wire[..n]).expect("send init");
 
