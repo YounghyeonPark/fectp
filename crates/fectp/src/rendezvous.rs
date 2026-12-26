@@ -1105,6 +1105,122 @@ fn serve_port(
     }
 }
 
+/// Introductions a client may have outstanding at once (SPEC A.3: a client
+/// SHOULD bound how many it acts on).
+pub const MAX_INTRODUCTIONS: usize = 16;
+
+/// How long a client waits on one introduction, end to end, before reporting
+/// it failed: the window for the other side to ask, then a direct attempt,
+/// then a relayed one. Ninety seconds.
+pub const INTRODUCTION_DEADLINE: Duration = Duration::from_secs(90);
+
+/// Binds a client sends a relay port before giving up on it, and how far
+/// apart.
+pub(crate) const BINDS: u8 = 5;
+pub(crate) const BIND_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How often a client proves its address to its relay port again while a
+/// relayed session is up, so a NAT that gives it a new mapping is followed.
+/// Well inside [`RELAY_IDLE`], and short of the half-minute some NATs forget
+/// an idle mapping in.
+pub const RELAY_REFRESH: Duration = Duration::from_secs(20);
+
+/// The least time between two proofs a client sends one relay port, however
+/// many retransmissions ask for one.
+pub(crate) const REFRESH_FLOOR: Duration = Duration::from_secs(1);
+
+/// Where one introduction a client asked for has got to.
+#[derive(Debug)]
+pub(crate) enum Stage {
+    /// Asked; waiting for the other side to ask too.
+    Asked,
+    /// Told where the other is. The starting side has a handshake under way.
+    Introduced {
+        outbound: Option<PeerId>,
+        relay_asked: bool,
+    },
+    /// Offered a relay port; proving this side's address to it, then, for
+    /// the starting side, connecting through it.
+    Relaying {
+        port: SocketAddr,
+        token: [u8; SECRET_LEN],
+        /// Whether the port has checked this side's address at least once.
+        checked: bool,
+        /// Whether this side has fallen back to version 0.3.1's bind, which
+        /// carries the token in the clear, for a port that never answered a
+        /// hello.
+        legacy: bool,
+        binds: u8,
+        next_bind: Instant,
+        outbound: Option<PeerId>,
+    },
+}
+
+/// One introduction a client asked for.
+#[derive(Debug)]
+pub(crate) struct Ask {
+    pub since: Instant,
+    pub stage: Stage,
+}
+
+/// A client's side of the rendezvous: who it is registered with, what it
+/// asked for, which of its sessions run through a relay.
+#[derive(Debug, Default)]
+pub(crate) struct ClientState {
+    pub rendezvous: Option<PeerId>,
+    pub registered: bool,
+    pub observed: Option<SocketAddr>,
+    pub asks: HashMap<Key, Ask>,
+    pub relayed: HashMap<PeerId, Link>,
+    pub groups: HashMap<GroupTag, Group>,
+}
+
+/// A group this client is in.
+#[derive(Debug)]
+pub(crate) struct Group {
+    /// What members' certificates are keyed with.
+    pub key: [u8; 32],
+    /// This client's own certificate, filed when it joins.
+    pub mac: [u8; 16],
+    /// Members whose certificates checked out, this client excepted.
+    pub members: HashSet<Key>,
+}
+
+/// A relayed session's port, kept so this side can prove its address to it
+/// again when its NAT moves it.
+#[derive(Debug)]
+pub(crate) struct Link {
+    pub port: SocketAddr,
+    pub token: [u8; SECRET_LEN],
+    /// Recorded through the 0.3.1 bind: the port will not follow a move.
+    pub legacy: bool,
+    pub next_refresh: Instant,
+    pub last_hello: Instant,
+}
+
+/// A hello: 0xF0, the kind, and sixteen random bytes, so it is the size of
+/// the check it draws.
+pub(crate) fn hello() -> Vec<u8> {
+    let mut hello = vec![NOT_A_FRAME, HELLO];
+    let mut pad = [0u8; SECRET_LEN];
+    UnwrapErr(SysRng).fill_bytes(&mut pad);
+    hello.extend_from_slice(&pad);
+    hello
+}
+
+/// The datagram answering a check with `nonce`, for a port with `token`.
+pub(crate) fn answer(token: &[u8; SECRET_LEN], nonce: &[u8], legacy: bool) -> Vec<u8> {
+    if legacy {
+        let mut proof = vec![NOT_A_FRAME, PROOF];
+        proof.extend_from_slice(nonce);
+        return proof;
+    }
+    let mut answer = vec![NOT_A_FRAME, ANSWER];
+    answer.extend_from_slice(nonce);
+    answer.extend_from_slice(&relay_answer(token, nonce));
+    answer
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1221,120 +1337,4 @@ mod tests {
         assert!(!starts(&b, &a));
         assert!(!starts(&a, &a), "nobody starts a handshake with itself");
     }
-}
-
-/// Introductions a client may have outstanding at once (SPEC A.3: a client
-/// SHOULD bound how many it acts on).
-pub const MAX_INTRODUCTIONS: usize = 16;
-
-/// How long a client waits on one introduction, end to end, before reporting
-/// it failed: the window for the other side to ask, then a direct attempt,
-/// then a relayed one. Ninety seconds.
-pub const INTRODUCTION_DEADLINE: Duration = Duration::from_secs(90);
-
-/// Binds a client sends a relay port before giving up on it, and how far
-/// apart.
-pub(crate) const BINDS: u8 = 5;
-pub(crate) const BIND_INTERVAL: Duration = Duration::from_millis(500);
-
-/// How often a client proves its address to its relay port again while a
-/// relayed session is up, so a NAT that gives it a new mapping is followed.
-/// Well inside [`RELAY_IDLE`], and short of the half-minute some NATs forget
-/// an idle mapping in.
-pub const RELAY_REFRESH: Duration = Duration::from_secs(20);
-
-/// The least time between two proofs a client sends one relay port, however
-/// many retransmissions ask for one.
-pub(crate) const REFRESH_FLOOR: Duration = Duration::from_secs(1);
-
-/// Where one introduction a client asked for has got to.
-#[derive(Debug)]
-pub(crate) enum Stage {
-    /// Asked; waiting for the other side to ask too.
-    Asked,
-    /// Told where the other is. The starting side has a handshake under way.
-    Introduced {
-        outbound: Option<PeerId>,
-        relay_asked: bool,
-    },
-    /// Offered a relay port; proving this side's address to it, then, for
-    /// the starting side, connecting through it.
-    Relaying {
-        port: SocketAddr,
-        token: [u8; SECRET_LEN],
-        /// Whether the port has checked this side's address at least once.
-        checked: bool,
-        /// Whether this side has fallen back to version 0.3.1's bind, which
-        /// carries the token in the clear, for a port that never answered a
-        /// hello.
-        legacy: bool,
-        binds: u8,
-        next_bind: Instant,
-        outbound: Option<PeerId>,
-    },
-}
-
-/// One introduction a client asked for.
-#[derive(Debug)]
-pub(crate) struct Ask {
-    pub since: Instant,
-    pub stage: Stage,
-}
-
-/// A client's side of the rendezvous: who it is registered with, what it
-/// asked for, which of its sessions run through a relay.
-#[derive(Debug, Default)]
-pub(crate) struct ClientState {
-    pub rendezvous: Option<PeerId>,
-    pub registered: bool,
-    pub observed: Option<SocketAddr>,
-    pub asks: HashMap<Key, Ask>,
-    pub relayed: HashMap<PeerId, Link>,
-    pub groups: HashMap<GroupTag, Group>,
-}
-
-/// A group this client is in.
-#[derive(Debug)]
-pub(crate) struct Group {
-    /// What members' certificates are keyed with.
-    pub key: [u8; 32],
-    /// This client's own certificate, filed when it joins.
-    pub mac: [u8; 16],
-    /// Members whose certificates checked out, this client excepted.
-    pub members: HashSet<Key>,
-}
-
-/// A relayed session's port, kept so this side can prove its address to it
-/// again when its NAT moves it.
-#[derive(Debug)]
-pub(crate) struct Link {
-    pub port: SocketAddr,
-    pub token: [u8; SECRET_LEN],
-    /// Recorded through the 0.3.1 bind: the port will not follow a move.
-    pub legacy: bool,
-    pub next_refresh: Instant,
-    pub last_hello: Instant,
-}
-
-/// A hello: 0xF0, the kind, and sixteen random bytes, so it is the size of
-/// the check it draws.
-pub(crate) fn hello() -> Vec<u8> {
-    let mut hello = vec![NOT_A_FRAME, HELLO];
-    let mut pad = [0u8; SECRET_LEN];
-    UnwrapErr(SysRng).fill_bytes(&mut pad);
-    hello.extend_from_slice(&pad);
-    hello
-}
-
-/// The datagram answering a check with `nonce`, for a port with `token`.
-pub(crate) fn answer(token: &[u8; SECRET_LEN], nonce: &[u8], legacy: bool) -> Vec<u8> {
-    if legacy {
-        let mut proof = vec![NOT_A_FRAME, PROOF];
-        proof.extend_from_slice(nonce);
-        return proof;
-    }
-    let mut answer = vec![NOT_A_FRAME, ANSWER];
-    answer.extend_from_slice(nonce);
-    answer.extend_from_slice(&relay_answer(token, nonce));
-    answer
 }
